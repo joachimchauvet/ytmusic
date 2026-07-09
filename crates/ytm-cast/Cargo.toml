@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rust_cast = "0.19"
+rust_cast = { version = "0.19", features = ["thread_safe"] }
+rustls = "0.23"
 mdns-sd = "0.13"
 serde = { workspace = true }
 serde_json = { workspace = true }

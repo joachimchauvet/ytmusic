@@ -1,6 +1,6 @@
 //! The reqwest-based InnerTube client.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
@@ -80,6 +80,12 @@ impl Client {
         })
     }
 
+    fn visitor_data(&self) -> MutexGuard<'_, Option<String>> {
+        self.visitor_data
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Access the underlying HTTP client (used by the auth flows).
     pub fn http(&self) -> &reqwest::Client {
         &self.http
@@ -93,7 +99,7 @@ impl Client {
     // -- request plumbing ---------------------------------------------------
 
     fn context(&self) -> Value {
-        let visitor = self.visitor_data.lock().unwrap().clone();
+        let visitor = self.visitor_data().clone();
         let mut client = json!({
             "clientName": "WEB_REMIX",
             "clientVersion": self.client_version,
@@ -125,7 +131,7 @@ impl Client {
             .header("content-type", "application/json")
             .header("x-goog-authuser", "0");
 
-        if let Some(v) = self.visitor_data.lock().unwrap().clone() {
+        if let Some(v) = self.visitor_data().clone() {
             req = req.header("x-goog-visitor-id", v);
         }
         req = self.apply_auth(req).await?;
@@ -151,7 +157,7 @@ impl Client {
             .pointer("/responseContext/visitorData")
             .and_then(Value::as_str)
         {
-            *self.visitor_data.lock().unwrap() = Some(v.to_owned());
+            *self.visitor_data() = Some(v.to_owned());
         }
 
         Ok(value)
@@ -296,5 +302,30 @@ mod tests {
     fn civil_from_days_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(18_993), (2022, 1, 1));
+    }
+
+    #[test]
+    fn visitor_data_lock_recovers_after_poison() {
+        let client = Arc::new(Client::new().unwrap());
+        let poisoned = Arc::clone(&client);
+
+        let _ = std::thread::spawn(move || {
+            let mut visitor = poisoned.visitor_data.lock().unwrap();
+            *visitor = Some("visitor-before-panic".to_string());
+            panic!("poison visitor_data");
+        })
+        .join();
+
+        let context = client.context();
+        assert_eq!(
+            context.pointer("/context/client/visitorData"),
+            Some(&Value::String("visitor-before-panic".to_string()))
+        );
+
+        *client.visitor_data() = Some("visitor-after-poison".to_string());
+        assert_eq!(
+            client.context().pointer("/context/client/visitorData"),
+            Some(&Value::String("visitor-after-poison".to_string()))
+        );
     }
 }

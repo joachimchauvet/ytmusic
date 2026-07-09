@@ -1,28 +1,36 @@
 //! CASTv2 session management.
 //!
-//! [`rust_cast`] is a synchronous, single-threaded (`Rc`-based) client. We give
-//! it a dedicated OS thread that exclusively owns the [`CastDevice`] connection
-//! and pump it from an async front-end via a command channel.
+//! [`rust_cast`] is a synchronous client. We give the CAST device to one
+//! dedicated OS thread, but construct the TLS stream ourselves so the underlying
+//! TCP socket has a real `SO_RCVTIMEO` read deadline.
 //!
-//! The thread loop:
+//! The session thread loop:
 //!   1. drains all pending commands (each executed synchronously against the
-//!      connection, which reads its own responses),
-//!   2. then blocks on a single `receive()` to answer the device's `PING` with a
-//!      `PONG` — this keeps the virtual connection alive.
+//!      connection, with a temporarily longer read deadline for rust_cast RPC
+//!      helpers that wait for a response),
+//!   2. calls `receive()` once with a short read deadline and answers device
+//!      `PING`s with `PONG`s.
 //!
-//! Because the device sends `PING` roughly every 5s, a queued command is
-//! serviced within ~5s in the worst case (a `PING` unblocks the loop). This is
-//! fine in practice: after launch, playback control flows over the Lounge API,
-//! not the cast channel — the cast channel only does launch / screenId / volume
-//! / stop / keep-alive.
+//! The tick is what keeps async callers from depending on inbound CAST traffic
+//! before the command queue is serviced. One residual limitation remains:
+//! if the read deadline fires after a CAST length prefix but before the full
+//! frame arrives, the length-prefixed framing is desynchronized and the next
+//! read will surface as a fatal parse/connection error. That only happens when
+//! the device stalls mid-message.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rust_cast::channels::connection::ConnectionChannel;
 use rust_cast::channels::heartbeat::HeartbeatResponse;
-use rust_cast::channels::receiver::{Application, CastDeviceApp};
-use rust_cast::message_manager::CastMessagePayload;
-use rust_cast::{CastDevice, ChannelMessage};
+use rust_cast::channels::heartbeat::HeartbeatChannel;
+use rust_cast::channels::receiver::{Application, CastDeviceApp, ReceiverChannel};
+use rust_cast::message_manager::{CastMessagePayload, MessageManager};
+use rust_cast::{ChannelMessage, NoCertificateVerification};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::CastError;
@@ -36,9 +44,14 @@ pub const MDX_NAMESPACE: &str = "urn:x-cast:com.google.youtube.mdx";
 
 /// Default platform receiver destination id used by `rust_cast`.
 const PLATFORM_RECEIVER_ID: &str = "receiver-0";
+const DEFAULT_SENDER_ID: &str = "sender-0";
 
 /// How long to wait for the mdx `screenId` after launching the receiver.
 const SCREEN_ID_TIMEOUT: Duration = Duration::from_secs(10);
+const RECEIVE_TICK: Duration = Duration::from_secs(1);
+const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+type CastStream = StreamOwned<ClientConnection, TcpStream>;
 
 /// Commands sent from [`CastSession`] to the connection thread.
 enum Command {
@@ -48,6 +61,98 @@ enum Command {
     SetVolume(f32, oneshot::Sender<Result<(), CastError>>),
     GetVolume(oneshot::Sender<Result<f32, CastError>>),
     Shutdown,
+}
+
+struct Device {
+    msg: Arc<MessageManager<CastStream>>,
+    connection: ConnectionChannel<'static, CastStream>,
+    heartbeat: HeartbeatChannel<'static, CastStream>,
+    receiver: ReceiverChannel<'static, CastStream>,
+    socket: TcpStream,
+}
+
+impl Device {
+    fn connect(addr: SocketAddr) -> Result<Self, CastError> {
+        let host = addr.ip().to_string();
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .map_err(|e| CastError::Connect(e.to_string()))?;
+        tcp.set_read_timeout(Some(RECEIVE_TICK))
+            .map_err(|e| CastError::Connect(e.to_string()))?;
+        tcp.set_write_timeout(Some(RPC_READ_TIMEOUT))
+            .map_err(|e| CastError::Connect(e.to_string()))?;
+        let socket = tcp
+            .try_clone()
+            .map_err(|e| CastError::Connect(e.to_string()))?;
+
+        let config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_no_client_auth();
+        let server_name =
+            ServerName::try_from(host).map_err(|e| CastError::Connect(e.to_string()))?;
+        let conn = ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|e| CastError::Connect(e.to_string()))?;
+        let stream = StreamOwned::new(conn, tcp);
+        let msg = Arc::new(MessageManager::new(stream));
+
+        Ok(Self {
+            msg: Arc::clone(&msg),
+            connection: ConnectionChannel::new(DEFAULT_SENDER_ID, Arc::clone(&msg)),
+            heartbeat: HeartbeatChannel::new(
+                DEFAULT_SENDER_ID,
+                PLATFORM_RECEIVER_ID,
+                Arc::clone(&msg),
+            ),
+            receiver: ReceiverChannel::new(
+                DEFAULT_SENDER_ID,
+                PLATFORM_RECEIVER_ID,
+                Arc::clone(&msg),
+            ),
+            socket,
+        })
+    }
+
+    fn receive(&self) -> Result<ChannelMessage, rust_cast::errors::Error> {
+        let cast_message = self.msg.receive()?;
+
+        if self.connection.can_handle(&cast_message) {
+            return Ok(ChannelMessage::Connection(
+                self.connection.parse(&cast_message)?,
+            ));
+        }
+
+        if self.heartbeat.can_handle(&cast_message) {
+            return Ok(ChannelMessage::Heartbeat(
+                self.heartbeat.parse(&cast_message)?,
+            ));
+        }
+
+        if self.receiver.can_handle(&cast_message) {
+            return Ok(ChannelMessage::Receiver(self.receiver.parse(&cast_message)?));
+        }
+
+        Ok(ChannelMessage::Raw(cast_message))
+    }
+
+    fn set_read_timeout(&self, timeout: Duration) -> Result<(), CastError> {
+        self.socket
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| CastError::Protocol(e.to_string()))
+    }
+
+    fn with_rpc_read_timeout<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, rust_cast::errors::Error>,
+    ) -> Result<T, CastError> {
+        self.set_read_timeout(RPC_READ_TIMEOUT)?;
+        let result = f().map_err(CastError::from);
+        let restore = self.set_read_timeout(RECEIVE_TICK);
+        match (result, restore) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(err),
+        }
+    }
 }
 
 /// A live CASTv2 session with a single device.
@@ -63,8 +168,8 @@ impl CastSession {
     /// [`crate::CastDevice`], port 8009) and opens the platform virtual
     /// connection.
     ///
-    /// Uses `connect_without_host_verification` because Cast devices present
-    /// self-signed certificates that don't chain to public roots.
+    /// Skips TLS host verification because Cast devices present self-signed
+    /// certificates that don't chain to public roots.
     pub async fn connect(addr: SocketAddr) -> Result<CastSession, CastError> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -140,17 +245,16 @@ fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
     ready_tx: oneshot::Sender<Result<(), CastError>>,
 ) {
-    let host = addr.ip().to_string();
-    let device = match CastDevice::connect_without_host_verification(host, addr.port()) {
+    let device = match Device::connect(addr) {
         Ok(device) => device,
         Err(e) => {
-            let _ = ready_tx.send(Err(CastError::Connect(e.to_string())));
+            let _ = ready_tx.send(Err(e));
             return;
         }
     };
 
     // Open the virtual connection to the platform receiver and say hello.
-    if let Err(e) = device.connection.connect(PLATFORM_RECEIVER_ID.to_string()) {
+    if let Err(e) = device.connection.connect(PLATFORM_RECEIVER_ID) {
         let _ = ready_tx.send(Err(CastError::Connect(e.to_string())));
         return;
     }
@@ -164,7 +268,7 @@ fn run(
         loop {
             match cmd_rx.try_recv() {
                 Ok(Command::Shutdown) => {
-                    let _ = device.connection.disconnect(PLATFORM_RECEIVER_ID.to_string());
+                    let _ = device.connection.disconnect(PLATFORM_RECEIVER_ID);
                     return;
                 }
                 Ok(cmd) => handle_command(&device, &mut current_app, cmd),
@@ -173,55 +277,68 @@ fn run(
             }
         }
 
-        // 2. Block for one inbound frame to keep the connection alive.
+        // 2. Read at most one inbound frame. Socket read timeout is the tick.
         match device.receive() {
-            Ok(ChannelMessage::Heartbeat(HeartbeatResponse::Ping)) => {
-                let _ = device.heartbeat.pong();
+            Ok(message) => {
+                if handle_inbound(&device, message).is_err() {
+                    return;
+                }
             }
-            Ok(_) => {}
-            Err(_) => return, // connection lost
+            Err(err) if is_read_timeout(&err) => {}
+            Err(_) => return,
         }
     }
 }
 
-fn handle_command(device: &CastDevice, current_app: &mut Option<Application>, cmd: Command) {
+fn is_read_timeout(err: &rust_cast::errors::Error) -> bool {
+    matches!(
+        err,
+        rust_cast::errors::Error::Io(e)
+            if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    )
+}
+
+fn handle_inbound(device: &Device, message: ChannelMessage) -> Result<(), CastError> {
+    if matches!(message, ChannelMessage::Heartbeat(HeartbeatResponse::Ping)) {
+        device.heartbeat.pong()?;
+    }
+    Ok(())
+}
+
+fn handle_command(
+    device: &Device,
+    current_app: &mut Option<Application>,
+    cmd: Command,
+) {
     match cmd {
         Command::LaunchYoutube(reply) => {
             let _ = reply.send(launch_youtube_inner(device, current_app));
         }
         Command::LaunchApp(app_id, reply) => {
-            let result = device
-                .receiver
-                .launch_app(&CastDeviceApp::Custom(app_id))
-                .map_err(CastError::from)
-                .map(|app| {
-                    *current_app = Some(app);
-                });
+            let result = device.with_rpc_read_timeout(|| {
+                device.receiver.launch_app(&CastDeviceApp::Custom(app_id))
+            })
+            .map(|app| {
+                *current_app = Some(app);
+            });
             let _ = reply.send(result);
         }
         Command::StopApp(reply) => {
             let result = match current_app.take() {
-                Some(app) => device
-                    .receiver
-                    .stop_app(app.session_id)
-                    .map_err(CastError::from),
+                Some(app) => device.with_rpc_read_timeout(|| device.receiver.stop_app(app.session_id)),
                 None => Ok(()),
             };
             let _ = reply.send(result);
         }
         Command::SetVolume(level, reply) => {
             let result = device
-                .receiver
-                .set_volume(level)
-                .map(|_| ())
-                .map_err(CastError::from);
+                .with_rpc_read_timeout(|| device.receiver.set_volume(level))
+                .map(|_| ());
             let _ = reply.send(result);
         }
         Command::GetVolume(reply) => {
             let result = device
-                .receiver
-                .get_status()
-                .map_err(CastError::from)
+                .with_rpc_read_timeout(|| device.receiver.get_status())
                 .map(|status| status.volume.level.unwrap_or(0.0));
             let _ = reply.send(result);
         }
@@ -232,10 +349,10 @@ fn handle_command(device: &CastDevice, current_app: &mut Option<Application>, cm
 /// Launches the YouTube receiver, connects to its transport, requests the mdx
 /// session status and returns the `screenId`.
 fn launch_youtube_inner(
-    device: &CastDevice,
+    device: &Device,
     current_app: &mut Option<Application>,
 ) -> Result<String, CastError> {
-    let app = device.receiver.launch_app(&CastDeviceApp::YouTube)?;
+    let app = device.with_rpc_read_timeout(|| device.receiver.launch_app(&CastDeviceApp::YouTube))?;
     let transport_id = app.transport_id.clone();
 
     // A virtual connection to the app's transport is required before it will
@@ -248,23 +365,48 @@ fn launch_youtube_inner(
         .receiver
         .broadcast_message(MDX_NAMESPACE, &GetMdxSessionStatus::default())?;
 
-    let deadline = Instant::now() + SCREEN_ID_TIMEOUT;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(CastError::Timeout("mdxSessionStatus".into()));
-        }
-        match device.receive()? {
-            ChannelMessage::Heartbeat(HeartbeatResponse::Ping) => {
-                device.heartbeat.pong()?;
-            }
-            ChannelMessage::Raw(msg) if msg.namespace == MDX_NAMESPACE => {
-                if let Some(screen_id) = parse_screen_id(&msg.payload)? {
-                    return Ok(screen_id);
+    wait_for_screen_id(
+        SCREEN_ID_TIMEOUT,
+        |_| match device.receive() {
+            Ok(message) => Ok(Some(message)),
+            Err(err) if is_read_timeout(&err) => Ok(None),
+            Err(err) => Err(CastError::from(err)),
+        },
+        || {
+            device.heartbeat.pong()?;
+            Ok(())
+        },
+    )
+    .and_then(|screen_id| screen_id.ok_or(CastError::NoScreenId))
+    .inspect_err(|_| {
+        let _ = device.connection.disconnect(transport_id);
+    })
+}
+
+fn wait_for_screen_id(
+    timeout: Duration,
+    mut recv: impl FnMut(Duration) -> Result<Option<ChannelMessage>, CastError>,
+    mut on_heartbeat_ping: impl FnMut() -> Result<(), CastError>,
+) -> Result<Option<String>, CastError> {
+    let deadline = Instant::now() + timeout;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let tick = remaining.min(RECEIVE_TICK);
+        match recv(tick)? {
+            None => {}
+            Some(message) => match message {
+                ChannelMessage::Heartbeat(HeartbeatResponse::Ping) => {
+                    on_heartbeat_ping()?;
                 }
-            }
-            _ => {}
+                ChannelMessage::Raw(msg) if msg.namespace == MDX_NAMESPACE => {
+                    if let Some(screen_id) = parse_screen_id(&msg.payload)? {
+                        return Ok(Some(screen_id));
+                    }
+                }
+                _ => {}
+            },
         }
     }
+    Err(CastError::Timeout("mdxSessionStatus".into()))
 }
 
 /// `{"type":"getMdxSessionStatus"}` request payload.
@@ -311,6 +453,18 @@ fn parse_screen_id_str(text: &str) -> Result<Option<String>, CastError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_cast::message_manager::CastMessage;
+    use std::net::TcpListener;
+    use std::sync::mpsc as std_mpsc;
+
+    fn mdx_message(payload: &str) -> ChannelMessage {
+        ChannelMessage::Raw(CastMessage {
+            namespace: MDX_NAMESPACE.to_string(),
+            source: "receiver-0".to_string(),
+            destination: "sender-0".to_string(),
+            payload: CastMessagePayload::String(payload.to_string()),
+        })
+    }
 
     #[test]
     fn parses_screen_id_from_mdx_status() {
@@ -339,8 +493,97 @@ mod tests {
     }
 
     #[test]
+    fn classifies_read_timeouts() {
+        let would_block = rust_cast::errors::Error::Io(io::Error::from(
+            io::ErrorKind::WouldBlock,
+        ));
+        let timed_out = rust_cast::errors::Error::Io(io::Error::from(io::ErrorKind::TimedOut));
+        let eof = rust_cast::errors::Error::Io(io::Error::from(io::ErrorKind::UnexpectedEof));
+
+        assert!(is_read_timeout(&would_block));
+        assert!(is_read_timeout(&timed_out));
+        assert!(!is_read_timeout(&eof));
+    }
+
+    #[test]
     fn get_mdx_request_serializes_correctly() {
         let json = serde_json::to_string(&GetMdxSessionStatus::default()).unwrap();
         assert_eq!(json, r#"{"type":"getMdxSessionStatus"}"#);
+    }
+
+    #[test]
+    fn screen_id_wait_returns_timeout_without_inbound_messages() {
+        let result = wait_for_screen_id(
+            Duration::from_millis(1),
+            |_| Ok(None),
+            || Ok(()),
+        );
+
+        assert!(matches!(result, Err(CastError::Timeout(_))));
+    }
+
+    #[test]
+    fn screen_id_wait_uses_forwarded_mdx_message() {
+        let mut messages = vec![mdx_message(
+            r#"{"type":"mdxSessionStatus","data":{"screenId":"screen-1"}}"#,
+        )]
+        .into_iter();
+
+        let result = wait_for_screen_id(
+            Duration::from_secs(1),
+            |_| Ok(messages.next()),
+            || Ok(()),
+        );
+
+        assert_eq!(result.unwrap(), Some("screen-1".to_string()));
+    }
+
+    #[test]
+    fn screen_id_wait_answers_heartbeat_ping() {
+        let mut messages = vec![
+            ChannelMessage::Heartbeat(HeartbeatResponse::Ping),
+            mdx_message(r#"{"type":"mdxSessionStatus","data":{"screenId":"screen-2"}}"#),
+        ]
+        .into_iter();
+        let mut pongs = 0;
+
+        let result = wait_for_screen_id(
+            Duration::from_secs(1),
+            |_| Ok(messages.next()),
+            || {
+                pongs += 1;
+                Ok(())
+            },
+        );
+
+        assert_eq!(result.unwrap(), Some("screen-2".to_string()));
+        assert_eq!(pongs, 1);
+    }
+
+    #[tokio::test]
+    async fn connect_to_silent_socket_fails_within_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            accepted_tx.send(()).unwrap();
+            let _socket = socket;
+            let _ = release_rx.recv_timeout(Duration::from_secs(20));
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(15), CastSession::connect(addr))
+            .await;
+
+        let _ = release_tx.send(());
+        let _ = server.join();
+        accepted_rx.try_recv().unwrap();
+
+        match result {
+            Ok(inner) => assert!(inner.is_err()),
+            Err(_) => panic!("connect hung against a silent open socket"),
+        }
     }
 }

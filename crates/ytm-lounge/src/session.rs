@@ -2,11 +2,11 @@
 //! stream, and issues playback commands.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 use crate::command::{self, Command};
 use crate::error::LoungeError;
@@ -61,6 +61,7 @@ struct Inner {
     remote_id: String,
     name: String,
     ids: Mutex<SessionIds>,
+    rebind_lock: AsyncMutex<()>,
     rid: AtomicU64,
     aid: AtomicI64,
 }
@@ -71,12 +72,16 @@ impl Inner {
     }
 
     fn ids(&self) -> SessionIds {
-        self.ids.lock().unwrap().clone()
+        lock_recover(&self.ids).clone()
     }
 
     fn token(&self) -> String {
-        self.lounge_token.lock().unwrap().clone()
+        lock_recover(&self.lounge_token).clone()
     }
+}
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 /// A live Lounge session with a paired screen.
@@ -106,6 +111,7 @@ impl LoungeSession {
             remote_id: random_id(),
             name: DEFAULT_NAME.to_string(),
             ids: Mutex::new(SessionIds::default()),
+            rebind_lock: AsyncMutex::new(()),
             rid: AtomicU64::new(1),
             aid: AtomicI64::new(-1),
         });
@@ -210,7 +216,7 @@ impl LoungeSession {
     /// Re-fetches the lounge token (e.g. after expiration) and re-binds.
     pub async fn refresh_token(&self) -> Result<(), LoungeError> {
         let token = get_lounge_token_with(&self.inner.client, &self.inner.screen_id).await?;
-        *self.inner.lounge_token.lock().unwrap() = token.token;
+        *lock_recover(&self.inner.lounge_token) = token.token;
         bind(&self.inner).await?;
         Ok(())
     }
@@ -225,6 +231,7 @@ impl Drop for LoungeSession {
 /// Performs a bind request, updating SID/gsessionid and AID, returning the
 /// events contained in the response.
 async fn bind(inner: &Inner) -> Result<Vec<RawEvent>, LoungeError> {
+    let _guard = inner.rebind_lock.lock().await;
     let rid = inner.next_rid();
     let token = inner.token();
     let query = bind_query(rid, &inner.remote_id, &inner.name, &token);
@@ -255,7 +262,7 @@ async fn bind(inner: &Inner) -> Result<Vec<RawEvent>, LoungeError> {
     }
 
     let (sid, gsession) = extract_session_ids(&events).ok_or(LoungeError::NoSessionIds)?;
-    *inner.ids.lock().unwrap() = SessionIds { sid, gsession };
+    *lock_recover(&inner.ids) = SessionIds { sid, gsession };
     inner
         .aid
         .store(stream::max_aid(&events, -1), Ordering::SeqCst);
@@ -267,9 +274,8 @@ async fn bind(inner: &Inner) -> Result<Vec<RawEvent>, LoungeError> {
 /// events and broadcasts them. Re-binds on stale-session statuses.
 async fn poll_loop(inner: Arc<Inner>, events_tx: broadcast::Sender<LoungeEvent>) {
     let mut retries = 0u32;
-    let mut decoder = ChunkDecoder::new();
 
-    loop {
+    'poll: loop {
         let ids = inner.ids();
         let token = inner.token();
         let aid = inner.aid.load(Ordering::SeqCst);
@@ -307,38 +313,47 @@ async fn poll_loop(inner: Arc<Inner>, events_tx: broadcast::Sender<LoungeEvent>)
             }
         }
 
-        retries = 0;
+        let mut decoder = ChunkDecoder::new();
         let mut resp = resp;
         loop {
             match resp.chunk().await {
                 Ok(Some(bytes)) => {
                     decoder.push(&bytes);
                     match drain(&mut decoder, &inner, &events_tx) {
-                        Ok(()) => {}
+                        Ok(made_progress) => record_poll_progress(&mut retries, made_progress),
                         Err(_) => break,
                     }
                 }
                 Ok(None) => break,       // server closed the long-poll; reopen
-                Err(_) => break,         // transport error; retry
+                Err(_) => {
+                    if !backoff(&mut retries).await {
+                        let _ = events_tx.send(LoungeEvent::Disconnected);
+                        break 'poll;
+                    }
+                    continue 'poll;
+                }
             }
         }
     }
 }
 
 /// Decodes all buffered chunks, updates AID and broadcasts typed events.
+/// Returns whether at least one complete length-prefixed chunk was consumed.
 fn drain(
     decoder: &mut ChunkDecoder,
     inner: &Inner,
     events_tx: &broadcast::Sender<LoungeEvent>,
-) -> Result<(), LoungeError> {
+) -> Result<bool, LoungeError> {
+    let mut made_progress = false;
     while let Some(chunk) = decoder.next_chunk()? {
+        made_progress = true;
         let events = stream::parse_chunk(&chunk)?;
         let new_aid = stream::max_aid(&events, inner.aid.load(Ordering::SeqCst));
         inner.aid.store(new_aid, Ordering::SeqCst);
 
         // Keep SID/gsession fresh if the stream re-issues them.
         if let Some((sid, gsession)) = extract_session_ids(&events) {
-            *inner.ids.lock().unwrap() = SessionIds { sid, gsession };
+            *lock_recover(&inner.ids) = SessionIds { sid, gsession };
         }
 
         for raw in &events {
@@ -347,7 +362,7 @@ fn drain(
             }
         }
     }
-    Ok(())
+    Ok(made_progress)
 }
 
 /// Posts a single command to the bind endpoint.
@@ -378,13 +393,26 @@ async fn send_command(inner: &Inner, cmd: &Command) -> Result<(), LoungeError> {
 /// Exponential-ish backoff bounded by [`MAX_POLL_RETRIES`]. Returns `false` when
 /// retries are exhausted.
 async fn backoff(retries: &mut u32) -> bool {
+    if !record_poll_failure(retries) {
+        return false;
+    }
+    let secs = 1u64 << (*retries - 1).min(4);
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    true
+}
+
+fn record_poll_failure(retries: &mut u32) -> bool {
     if *retries >= MAX_POLL_RETRIES {
         return false;
     }
     *retries += 1;
-    let secs = 1u64 << (*retries - 1).min(4);
-    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
     true
+}
+
+fn record_poll_progress(retries: &mut u32, made_progress: bool) {
+    if made_progress {
+        *retries = 0;
+    }
 }
 
 /// Extracts `(sid, gsessionid)` from bind events (`"c"` and `"S"`).
@@ -508,6 +536,23 @@ mod tests {
         }
     }
 
+    fn test_inner() -> Inner {
+        Inner {
+            client: reqwest::Client::new(),
+            screen_id: "screen".into(),
+            lounge_token: Mutex::new("token".into()),
+            remote_id: "remote".into(),
+            name: "name".into(),
+            ids: Mutex::new(SessionIds {
+                sid: "sid".into(),
+                gsession: "gsession".into(),
+            }),
+            rebind_lock: AsyncMutex::new(()),
+            rid: AtomicU64::new(1),
+            aid: AtomicI64::new(-1),
+        }
+    }
+
     #[test]
     fn classify_status_maps_correctly() {
         assert_eq!(classify_status(200), PollAction::Continue);
@@ -572,6 +617,66 @@ mod tests {
         assert!(encoded.contains("RID=7"));
         assert!(encoded.contains("SID=sid1"));
         assert!(encoded.contains("gsessionid=g1"));
+    }
+
+    #[test]
+    fn record_poll_failure_obeys_retry_budget() {
+        let mut retries = 0;
+        for expected in 1..=MAX_POLL_RETRIES {
+            assert!(record_poll_failure(&mut retries));
+            assert_eq!(retries, expected);
+        }
+        assert!(!record_poll_failure(&mut retries));
+        assert_eq!(retries, MAX_POLL_RETRIES);
+    }
+
+    #[test]
+    fn poll_progress_is_required_to_reset_retry_budget() {
+        let mut retries = 3;
+        record_poll_progress(&mut retries, false);
+        assert_eq!(retries, 3);
+
+        record_poll_progress(&mut retries, true);
+        assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn poisoned_locks_recover_values() {
+        let inner = Arc::new(test_inner());
+
+        let ids_inner = Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = ids_inner.ids.lock().unwrap();
+            panic!("poison ids");
+        })
+        .join();
+        assert_eq!(inner.ids().sid, "sid");
+
+        let token_inner = Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = token_inner.lounge_token.lock().unwrap();
+            panic!("poison token");
+        })
+        .join();
+        assert_eq!(inner.token(), "token");
+    }
+
+    #[tokio::test]
+    async fn rebind_lock_serializes_rebind_attempts() {
+        let inner = Arc::new(test_inner());
+        let first = inner.rebind_lock.lock().await;
+
+        let second_inner = Arc::clone(&inner);
+        let waiter = tokio::spawn(async move {
+            let _second = second_inner.rebind_lock.lock().await;
+            true
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        drop(first);
+        assert!(waiter.await.unwrap());
     }
 
     #[test]

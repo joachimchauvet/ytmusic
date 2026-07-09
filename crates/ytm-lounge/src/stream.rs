@@ -221,4 +221,21 @@ mod tests {
         dec.push(b"notanumber\n[]");
         assert!(dec.next_chunk().is_err());
     }
+
+    #[test]
+    fn new_decoder_discards_partial_previous_response() {
+        let first = "[[1,[\"partial\",{}]]\n]";
+        let second = "[[2,[\"fresh\",{}]]\n]";
+
+        let mut dropped = ChunkDecoder::new();
+        let partial = format!("{}\n", first.len());
+        dropped.push(partial.as_bytes());
+        assert_eq!(dropped.next_chunk().unwrap(), None);
+
+        let mut fresh = ChunkDecoder::new();
+        fresh.push(format!("{}\n{}", second.len(), second).as_bytes());
+        let events = parse_chunk(&fresh.next_chunk().unwrap().unwrap()).unwrap();
+        assert_eq!(events[0].aid, 2);
+        assert_eq!(events[0].name, "fresh");
+    }
 }
