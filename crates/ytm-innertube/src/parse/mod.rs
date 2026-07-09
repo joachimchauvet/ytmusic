@@ -82,13 +82,6 @@ pub(crate) fn nav_browse_id(v: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// The `videoId` reachable from a run/item's `navigationEndpoint` watch
-/// endpoint.
-pub(crate) fn nav_video_id(v: &Value) -> Option<&str> {
-    v.pointer("/navigationEndpoint/watchEndpoint/videoId")
-        .and_then(Value::as_str)
-}
-
 /// Given a list of text `runs` from a subtitle/byline, split them into credited
 /// artists and (optionally) an album. Artists are runs whose navigation target
 /// is a channel (`UC`/`MPLA`); the album is a run targeting `MPRE`. Plain-text
@@ -145,12 +138,151 @@ fn is_probably_artist(s: &str) -> bool {
     }
     let lower = s.to_ascii_lowercase();
     const METADATA: &[&str] = &[
-        "song", "songs", "album", "single", "ep", "video", "views", "view", "likes",
-        "plays", "subscribers", "playlist", "profile",
+        "song", "songs", "album", "single", "ep", "video", "views", "view", "likes", "plays",
+        "subscribers", "playlist", "profile",
     ];
     // e.g. "1.2M views", "1,234 plays"
-    if METADATA.iter().any(|m| lower.split_whitespace().any(|w| w == *m)) {
+    if METADATA
+        .iter()
+        .any(|m| lower.split_whitespace().any(|w| w == *m))
+    {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SearchFilter;
+    use serde_json::Value;
+
+    fn load(name: &str) -> Value {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading fixture {path}: {e}"));
+        serde_json::from_str(&text).expect("valid json fixture")
+    }
+
+    #[test]
+    fn duration_parsing() {
+        assert_eq!(parse_duration("3:44"), Some(224));
+        assert_eq!(parse_duration("4:19"), Some(259));
+        assert_eq!(parse_duration("1:02:03"), Some(3723));
+        assert_eq!(parse_duration("0:07"), Some(7));
+        assert_eq!(parse_duration("abc"), None);
+        assert!(looks_like_duration("4:38"));
+        assert!(!looks_like_duration("Daft Punk"));
+    }
+
+    #[test]
+    fn parses_artist_search_fixture() {
+        let root = load("search_artists.json");
+        let results = super::search::parse_search(&root, Some(SearchFilter::Artists));
+        assert!(
+            !results.artists.is_empty(),
+            "expected at least one artist result"
+        );
+        let first = &results.artists[0];
+        assert!(!first.browse_id.is_empty());
+        assert!(!first.name.is_empty());
+        assert!(first.thumbnail_url.as_deref().unwrap_or("").starts_with("http"));
+    }
+
+    #[test]
+    fn parses_playlist_search_fixture() {
+        let root = load("search_playlists.json");
+        let results = super::search::parse_search(&root, Some(SearchFilter::Playlists));
+        assert!(!results.playlists.is_empty());
+        let first = &results.playlists[0];
+        assert!(first.browse_id.starts_with("VL"));
+        assert!(!first.title.is_empty());
+    }
+
+    #[test]
+    fn parses_watch_queue_fixture() {
+        let root = load("watch_queue.json");
+        let queue = super::watch::parse_watch_queue(&root);
+        assert!(!queue.is_empty(), "expected a non-empty queue");
+        let track = &queue[0];
+        assert!(!track.video_id.is_empty());
+        assert!(!track.title.is_empty());
+        assert!(track.duration_secs.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn parses_playlist_browse_fixture() {
+        let root = load("playlist.json");
+        let playlist =
+            super::browse::parse_playlist(&root, "VLtest").expect("playlist should parse");
+        assert!(!playlist.title.is_empty());
+        assert!(!playlist.tracks.is_empty(), "expected playlist tracks");
+        let track = &playlist.tracks[0];
+        assert!(!track.video_id.is_empty());
+        assert!(!track.title.is_empty());
+        assert!(track.duration_secs.is_some());
+    }
+
+    #[test]
+    fn parses_album_result_from_synthetic_mrlir() {
+        // Mirrors the real album search MRLIR layout: flexColumns for
+        // title/type/artist/year plus a top-level navigation to an MPRE id.
+        let mrlir: Value = serde_json::json!({
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": { "runs": [ { "text": "Random Access Memories" } ] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    { "text": "Album" },
+                    { "text": " \u{2022} " },
+                    { "text": "Daft Punk",
+                      "navigationEndpoint": { "browseEndpoint": { "browseId": "UCabc" } } },
+                    { "text": " \u{2022} " },
+                    { "text": "2013" }
+                ] } } }
+            ],
+            "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_test123" } },
+            "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                { "url": "https://example/img.jpg", "width": 226, "height": 226 }
+            ] } } }
+        });
+        let album = super::search::parse_album_result(&mrlir).expect("album parses");
+        assert_eq!(album.browse_id, "MPREb_test123");
+        assert_eq!(album.title, "Random Access Memories");
+        assert_eq!(album.year.as_deref(), Some("2013"));
+        assert_eq!(album.artists.len(), 1);
+        assert_eq!(album.artists[0].name, "Daft Punk");
+        assert_eq!(album.artists[0].id.as_deref(), Some("UCabc"));
+    }
+
+    #[test]
+    fn parses_song_from_synthetic_mrlir() {
+        let mrlir: Value = serde_json::json!({
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": { "runs": [ { "text": "Get Lucky" } ] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    { "text": "Daft Punk",
+                      "navigationEndpoint": { "browseEndpoint": { "browseId": "UCartist" } } },
+                    { "text": " \u{2022} " },
+                    { "text": "Random Access Memories",
+                      "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREalbum" } } }
+                ] } } }
+            ],
+            "fixedColumns": [
+                { "musicResponsiveListItemFixedColumnRenderer": {
+                    "text": { "runs": [ { "text": "6:07" } ] } } }
+            ],
+            "playlistItemData": { "videoId": "vidGetLucky" },
+            "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                { "url": "https://example/song.jpg", "width": 60, "height": 60 }
+            ] } } }
+        });
+        let song = super::search::parse_song(&mrlir).expect("song parses");
+        assert_eq!(song.video_id, "vidGetLucky");
+        assert_eq!(song.title, "Get Lucky");
+        assert_eq!(song.duration_secs, Some(367));
+        assert_eq!(song.artists.len(), 1);
+        assert_eq!(song.artists[0].name, "Daft Punk");
+        assert_eq!(song.album.as_ref().unwrap().name, "Random Access Memories");
+    }
 }

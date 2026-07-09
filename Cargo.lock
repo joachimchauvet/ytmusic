@@ -5632,6 +5632,7 @@ dependencies = [
 name = "ytm-lounge"
 version = "0.1.0"
 dependencies = [
+ "form_urlencoded",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

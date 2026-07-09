@@ -23,6 +23,7 @@
 - Reviews of plans or implementations: Use **fable-5** or **opus-4.8** (optionally add gpt-5.5 for an independent/second perspective).
 - Never default to Haiku for meaningful work.
 - Claude models tend to be better at Convex than gpt-5.5 out of the box
+- Rust backend changes: prefer **gpt-5.5** over Opus. Opus is really nice for UI and Svelte work.
 
 **Invocation Mechanics**:
 

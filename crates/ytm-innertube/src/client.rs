@@ -1,0 +1,300 @@
+//! The reqwest-based InnerTube client.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::auth::{CookieAuth, OAuthCredentials, Token, TokenStore};
+use crate::error::{Error, Result};
+use crate::model::{
+    Album, Artist, HomeFeed, Playlist, QueueTrack, SearchFilter, SearchResults,
+};
+use crate::parse;
+
+const ORIGIN: &str = "https://music.youtube.com";
+const API_BASE: &str = "https://music.youtube.com/youtubei/v1/";
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0";
+
+/// Selected authentication mode for a [`Client`].
+enum Auth {
+    Cookie(CookieAuth),
+    OAuth {
+        creds: OAuthCredentials,
+        token: AsyncMutex<Token>,
+        store: Option<Arc<dyn TokenStore>>,
+    },
+}
+
+/// Async client for the YouTube Music InnerTube API.
+///
+/// Construct one of:
+/// * [`Client::new`] — unauthenticated (search / browse / next all work).
+/// * [`Client::with_cookie`] — raw-cookie auth.
+/// * [`Client::with_oauth`] — OAuth device-flow token with auto-refresh.
+pub struct Client {
+    http: reqwest::Client,
+    client_version: String,
+    /// Cached `visitorData` echoed back by the API; improves catalog coverage.
+    visitor_data: Mutex<Option<String>>,
+    auth: Option<Auth>,
+}
+
+impl Client {
+    /// Create an unauthenticated client.
+    pub fn new() -> Result<Self> {
+        Self::with_auth(None)
+    }
+
+    /// Create a client authenticated with a raw `Cookie` header.
+    pub fn with_cookie(cookie: impl Into<String>) -> Result<Self> {
+        let auth = CookieAuth::new(cookie)?;
+        Self::with_auth(Some(Auth::Cookie(auth)))
+    }
+
+    /// Create a client authenticated with an OAuth [`Token`]. The token is
+    /// refreshed automatically using `creds` when it is about to expire; if a
+    /// [`TokenStore`] is provided, refreshed tokens are persisted through it.
+    pub fn with_oauth(
+        creds: OAuthCredentials,
+        token: Token,
+        store: Option<Arc<dyn TokenStore>>,
+    ) -> Result<Self> {
+        Self::with_auth(Some(Auth::OAuth {
+            creds,
+            token: AsyncMutex::new(token),
+            store,
+        }))
+    }
+
+    fn with_auth(auth: Option<Auth>) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()?;
+        Ok(Client {
+            http,
+            client_version: current_client_version(),
+            visitor_data: Mutex::new(None),
+            auth,
+        })
+    }
+
+    /// Access the underlying HTTP client (used by the auth flows).
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The `WEB_REMIX` client version string this client sends.
+    pub fn client_version(&self) -> &str {
+        &self.client_version
+    }
+
+    // -- request plumbing ---------------------------------------------------
+
+    fn context(&self) -> Value {
+        let visitor = self.visitor_data.lock().unwrap().clone();
+        let mut client = json!({
+            "clientName": "WEB_REMIX",
+            "clientVersion": self.client_version,
+            "hl": "en",
+            "gl": "US",
+        });
+        if let Some(v) = visitor {
+            client["visitorData"] = json!(v);
+        }
+        json!({ "context": { "client": client, "user": {} } })
+    }
+
+    /// POST `body` to `endpoint` and return the parsed JSON response.
+    async fn request(&self, endpoint: &str, body: Value) -> Result<Value> {
+        // Merge the context into the request body.
+        let mut full = self.context();
+        if let (Some(obj), Value::Object(extra)) = (full.as_object_mut(), body) {
+            for (k, v) in extra {
+                obj.insert(k, v);
+            }
+        }
+
+        let url = format!("{API_BASE}{endpoint}?prettyPrint=false");
+        let mut req = self
+            .http
+            .post(&url)
+            .header("origin", ORIGIN)
+            .header("referer", format!("{ORIGIN}/"))
+            .header("content-type", "application/json")
+            .header("x-goog-authuser", "0");
+
+        if let Some(v) = self.visitor_data.lock().unwrap().clone() {
+            req = req.header("x-goog-visitor-id", v);
+        }
+        req = self.apply_auth(req).await?;
+
+        let resp = req.json(&full).send().await?;
+        let status = resp.status();
+        let value: Value = resp.json().await?;
+
+        if !status.is_success() {
+            let message = value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed")
+                .to_owned();
+            return Err(Error::Api {
+                status: status.as_u16(),
+                message,
+            });
+        }
+
+        // Cache visitorData for subsequent requests.
+        if let Some(v) = value
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+        {
+            *self.visitor_data.lock().unwrap() = Some(v.to_owned());
+        }
+
+        Ok(value)
+    }
+
+    async fn apply_auth(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
+        match &self.auth {
+            None => Ok(req),
+            Some(Auth::Cookie(cookie)) => Ok(req
+                .header("authorization", cookie.authorization(ORIGIN))
+                .header("cookie", cookie.cookie.clone())),
+            Some(Auth::OAuth {
+                creds,
+                token,
+                store,
+            }) => {
+                let mut guard = token.lock().await;
+                if guard.is_expiring() && !guard.refresh_token.is_empty() {
+                    let fresh = creds.refresh(&self.http, &guard.refresh_token).await?;
+                    *guard = fresh;
+                    if let Some(store) = store {
+                        store.store(&guard.to_json());
+                    }
+                }
+                Ok(req.header("authorization", guard.authorization()))
+            }
+        }
+    }
+
+    // -- public API ---------------------------------------------------------
+
+    /// Search the catalog. With no filter this returns a mix of result types;
+    /// with a [`SearchFilter`] only the matching bucket is populated.
+    pub async fn search(
+        &self,
+        query: &str,
+        filter: Option<SearchFilter>,
+    ) -> Result<SearchResults> {
+        let mut body = json!({ "query": query });
+        if let Some(f) = filter {
+            body["params"] = json!(f.params());
+        }
+        let resp = self.request("search", body).await?;
+        Ok(parse::search::parse_search(&resp, filter))
+    }
+
+    /// Fetch the personalized (or generic, when unauthenticated) home feed.
+    pub async fn get_home(&self) -> Result<HomeFeed> {
+        let body = json!({ "browseId": "FEmusic_home" });
+        let resp = self.request("browse", body).await?;
+        Ok(parse::browse::parse_home(&resp))
+    }
+
+    /// Fetch an album page by its `MPRE...` browse id.
+    pub async fn get_album(&self, browse_id: &str) -> Result<Album> {
+        let body = json!({ "browseId": browse_id });
+        let resp = self.request("browse", body).await?;
+        parse::browse::parse_album(&resp, browse_id)
+            .ok_or_else(|| Error::parse(format!("album {browse_id}")))
+    }
+
+    /// Fetch an artist page by its `UC...` browse id.
+    pub async fn get_artist(&self, browse_id: &str) -> Result<Artist> {
+        let body = json!({ "browseId": browse_id });
+        let resp = self.request("browse", body).await?;
+        parse::browse::parse_artist(&resp, browse_id)
+            .ok_or_else(|| Error::parse(format!("artist {browse_id}")))
+    }
+
+    /// Fetch a playlist page by its `VL...` browse id. A bare `PL...` id is
+    /// accepted and prefixed with `VL` automatically.
+    pub async fn get_playlist(&self, browse_id: &str) -> Result<Playlist> {
+        let normalized = if browse_id.starts_with("VL") {
+            browse_id.to_owned()
+        } else {
+            format!("VL{browse_id}")
+        };
+        let body = json!({ "browseId": normalized });
+        let resp = self.request("browse", body).await?;
+        parse::browse::parse_playlist(&resp, &normalized)
+            .ok_or_else(|| Error::parse(format!("playlist {normalized}")))
+    }
+
+    /// Fetch the watch/radio queue (up-next) for a video id via the `next`
+    /// endpoint — used to build cast queues.
+    pub async fn get_watch_queue(&self, video_id: &str) -> Result<Vec<QueueTrack>> {
+        let body = json!({
+            "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "params": "wAEB",
+            "isAudioOnly": true,
+        });
+        let resp = self.request("next", body).await?;
+        Ok(parse::watch::parse_watch_queue(&resp))
+    }
+}
+
+/// Compute the current `WEB_REMIX` client version: `1.<YYYYMMDD>.01.00`.
+fn current_client_version() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    format!("1.{y:04}{m:02}{d:02}.01.00")
+}
+
+/// Convert a count of days since the Unix epoch to a `(year, month, day)`
+/// Gregorian date. Howard Hinnant's `civil_from_days` algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_version_shape() {
+        let v = current_client_version();
+        // 1.YYYYMMDD.01.00
+        let parts: Vec<&str> = v.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "1");
+        assert_eq!(parts[1].len(), 8);
+        assert!(parts[1].chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn civil_from_days_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(18_993), (2022, 1, 1));
+    }
+}
