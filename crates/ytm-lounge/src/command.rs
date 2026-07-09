@@ -2,7 +2,8 @@
 //!
 //! Every command is a single request `req0` posted to the bind endpoint. The
 //! command selector goes in `req0__sc` and its arguments in `req0_<name>`; the
-//! request set is prefixed by `count=1`.
+//! request set is prefixed by `count=1`; command POSTs add the session command
+//! offset as `ofs=<n>`.
 //!
 //! The builders here are pure and produce an ordered `Vec<(String, String)>` so
 //! the exact serialized body can be asserted in unit tests via [`encode`].
@@ -36,6 +37,15 @@ impl Command {
     pub fn body(&self) -> String {
         encode(&self.params)
     }
+
+    /// Serializes this command for a live session with the Lounge command offset.
+    pub(crate) fn body_with_offset(&self, ofs: u64) -> String {
+        let mut params = Vec::with_capacity(self.params.len() + 1);
+        params.push(("count".to_string(), "1".to_string()));
+        params.push(("ofs".to_string(), ofs.to_string()));
+        params.extend(self.params.iter().skip(1).cloned());
+        encode(&params)
+    }
 }
 
 /// Starts a fresh queue: play `video_id` now and enqueue `video_ids`.
@@ -54,16 +64,13 @@ pub fn set_playlist(
     } else {
         video_ids.join(",")
     };
-    let mut cmd = Command::new("setPlaylist")
+    Command::new("setPlaylist")
         .arg("videoId", video_id)
         .arg("currentTime", format_num(current_time))
         .arg("currentIndex", index.to_string())
         .arg("audioOnly", "false")
-        .arg("videoIds", ids_csv);
-    if let Some(list_id) = list_id {
-        cmd = cmd.arg("listId", list_id);
-    }
-    cmd
+        .arg("videoIds", ids_csv)
+        .arg("listId", list_id.unwrap_or(""))
 }
 
 /// Appends a video to the end of the queue.
@@ -149,7 +156,15 @@ mod tests {
             cmd.body(),
             "count=1&req0__sc=setPlaylist&req0_videoId=dQw4w9WgXcQ\
              &req0_currentTime=0&req0_currentIndex=0&req0_audioOnly=false\
-             &req0_videoIds=dQw4w9WgXcQ"
+             &req0_videoIds=dQw4w9WgXcQ&req0_listId="
+        );
+        // Live command POSTs must carry the Channel API command offset (`ofs`) in
+        // the body; missing it is accepted HTTP-wise but ignored by receivers.
+        assert_eq!(
+            cmd.body_with_offset(0),
+            "count=1&ofs=0&req0__sc=setPlaylist&req0_videoId=dQw4w9WgXcQ\
+             &req0_currentTime=0&req0_currentIndex=0&req0_audioOnly=false\
+             &req0_videoIds=dQw4w9WgXcQ&req0_listId="
         );
     }
 
@@ -165,7 +180,18 @@ mod tests {
             cmd.body(),
             "count=1&req0__sc=setPlaylist&req0_videoId=bbbbbbbbbbb\
              &req0_currentTime=12&req0_currentIndex=1&req0_audioOnly=false\
-             &req0_videoIds=aaaaaaaaaaa%2Cbbbbbbbbbbb%2Cccccccccccc"
+             &req0_videoIds=aaaaaaaaaaa%2Cbbbbbbbbbbb%2Cccccccccccc&req0_listId="
+        );
+    }
+
+    #[test]
+    fn set_playlist_with_list_id_is_exact() {
+        let cmd = set_playlist("dQw4w9WgXcQ", &[], 0, 0.0, Some("PLabc"));
+        assert_eq!(
+            cmd.body_with_offset(3),
+            "count=1&ofs=3&req0__sc=setPlaylist&req0_videoId=dQw4w9WgXcQ\
+             &req0_currentTime=0&req0_currentIndex=0&req0_audioOnly=false\
+             &req0_videoIds=dQw4w9WgXcQ&req0_listId=PLabc"
         );
     }
 

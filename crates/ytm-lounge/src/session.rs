@@ -64,11 +64,16 @@ struct Inner {
     rebind_lock: AsyncMutex<()>,
     rid: AtomicU64,
     aid: AtomicI64,
+    ofs: AtomicU64,
 }
 
 impl Inner {
     fn next_rid(&self) -> u64 {
         self.rid.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn next_ofs(&self) -> u64 {
+        self.ofs.fetch_add(1, Ordering::SeqCst)
     }
 
     fn ids(&self) -> SessionIds {
@@ -114,6 +119,7 @@ impl LoungeSession {
             rebind_lock: AsyncMutex::new(()),
             rid: AtomicU64::new(1),
             aid: AtomicI64::new(-1),
+            ofs: AtomicU64::new(0),
         });
 
         let (events_tx, _) = broadcast::channel(256);
@@ -268,6 +274,7 @@ async fn bind(inner: &Inner) -> Result<Vec<RawEvent>, LoungeError> {
     inner
         .aid
         .store(stream::max_aid(&events, -1), Ordering::SeqCst);
+    inner.ofs.store(0, Ordering::SeqCst);
 
     Ok(events)
 }
@@ -372,7 +379,16 @@ async fn send_command(inner: &Inner, cmd: &Command) -> Result<(), LoungeError> {
     let ids = inner.ids();
     let token = inner.token();
     let rid = inner.next_rid();
-    let query = command_query(rid, &inner.remote_id, &token, &ids.sid, &ids.gsession);
+    let aid = inner.aid.load(Ordering::SeqCst);
+    let query = command_query(
+        rid,
+        &inner.remote_id,
+        &token,
+        &ids.sid,
+        &ids.gsession,
+        aid,
+    );
+    let body = cmd.body_with_offset(inner.next_ofs());
 
     let resp = inner
         .client
@@ -381,7 +397,7 @@ async fn send_command(inner: &Inner, cmd: &Command) -> Result<(), LoungeError> {
         .header("Origin", ORIGIN)
         .header(LOUNGE_ID_HEADER, &token)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(cmd.body())
+        .body(body)
         .send()
         .await?;
 
@@ -483,6 +499,7 @@ fn command_query(
     token: &str,
     sid: &str,
     gsession: &str,
+    aid: i64,
 ) -> Vec<(String, String)> {
     vec![
         ("device".into(), DEVICE.into()),
@@ -494,6 +511,7 @@ fn command_query(
         ("SID".into(), sid.into()),
         ("gsessionid".into(), gsession.into()),
         ("RID".into(), rid.to_string()),
+        ("AID".into(), aid.to_string()),
         ("zx".into(), zx()),
     ]
 }
@@ -552,6 +570,7 @@ mod tests {
             rebind_lock: AsyncMutex::new(()),
             rid: AtomicU64::new(1),
             aid: AtomicI64::new(-1),
+            ofs: AtomicU64::new(0),
         }
     }
 
@@ -614,11 +633,21 @@ mod tests {
 
     #[test]
     fn command_query_increments_rid() {
-        let q = command_query(7, "rid", "tok", "sid1", "g1");
+        let q = command_query(7, "rid", "tok", "sid1", "g1", 42);
         let encoded = command::encode(&q);
         assert!(encoded.contains("RID=7"));
         assert!(encoded.contains("SID=sid1"));
         assert!(encoded.contains("gsessionid=g1"));
+        assert!(encoded.contains("AID=42"));
+    }
+
+    #[test]
+    fn command_offset_increments_and_resets_on_bind() {
+        let inner = test_inner();
+        assert_eq!(inner.next_ofs(), 0);
+        assert_eq!(inner.next_ofs(), 1);
+        inner.ofs.store(0, Ordering::SeqCst);
+        assert_eq!(inner.next_ofs(), 0);
     }
 
     #[test]
