@@ -95,9 +95,17 @@ export class LocalPlayer {
 		this.audio.currentTime = 0;
 		try {
 			await this.audio.play();
-		} catch {
-			// play() can reject on autoplay policy / rapid track switches; the
-			// pause/play events keep the reported state in sync regardless.
+		} catch (err) {
+			// AbortError just means a newer load() superseded this one — benign.
+			// Anything else (esp. NotAllowedError from the WKWebView autoplay
+			// policy) must be surfaced, not swallowed, or playback fails silently.
+			const name = (err as DOMException)?.name;
+			if (name === "AbortError") return;
+			this.handlers?.onError(
+				name === "NotAllowedError"
+					? "The system blocked playback from starting. Press play to try again."
+					: "Couldn't start playback."
+			);
 		}
 	}
 

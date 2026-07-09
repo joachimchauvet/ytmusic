@@ -6,7 +6,14 @@ export function formatTime(totalSeconds: number | undefined | null): string {
 	return `${m}:${sec.toString().padStart(2, "0")}`;
 }
 
-export function formatArtists(artists: string[] | undefined): string {
+// Accepts the backend ArtistRef shape ({ name }) and, defensively, plain
+// strings (used by mock data), so it renders correctly in both modes.
+export function formatArtists(
+	artists: ReadonlyArray<{ name: string } | string> | undefined
+): string {
 	if (!artists || artists.length === 0) return "";
-	return artists.join(", ");
+	return artists
+		.map((a) => (typeof a === "string" ? a : (a?.name ?? "")))
+		.filter(Boolean)
+		.join(", ");
 }

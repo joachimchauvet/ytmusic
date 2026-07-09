@@ -82,23 +82,23 @@ const artistsCatalog: ArtistResult[] = [
 ].map((a) => ({ ...a, thumbnailUrl: placeholderArt(a.browseId, a.name) }));
 
 const songsCatalog: CatalogSong[] = [
-	{ videoId: "vid-001", title: "Neon Drift", artists: ["Lume Foster"], album: "Static Bloom", durationSecs: 214 },
-	{ videoId: "vid-002", title: "Glass Horizon", artists: ["Kilowatt Youth"], album: "Sunroom", durationSecs: 187 },
-	{ videoId: "vid-003", title: "Paper Moons", artists: ["Vela Ortiz"], album: "Paper Moons", durationSecs: 231 },
-	{ videoId: "vid-004", title: "After the Rain", artists: ["Night Bloom"], album: "Low Tide", durationSecs: 198 },
-	{ videoId: "vid-005", title: "Static Bloom", artists: ["Lume Foster"], album: "Static Bloom", durationSecs: 176 },
-	{ videoId: "vid-006", title: "Midnight Freight", artists: ["Kilowatt Youth", "Vela Ortiz"], album: "Sunroom", durationSecs: 245 },
-	{ videoId: "vid-007", title: "Low Tide", artists: ["Night Bloom"], album: "Low Tide", durationSecs: 203 },
-	{ videoId: "vid-008", title: "Amber Signal", artists: ["Vela Ortiz"], album: "Paper Moons", durationSecs: 220 },
-	{ videoId: "vid-009", title: "Halflight", artists: ["Lume Foster"], album: "Static Bloom", durationSecs: 192 },
-	{ videoId: "vid-010", title: "Radio Silence", artists: ["Night Bloom"], album: "Low Tide", durationSecs: 210 }
+	{ videoId: "vid-001", title: "Neon Drift", artists: [{ name: "Lume Foster" }], album: "Static Bloom", durationSecs: 214 },
+	{ videoId: "vid-002", title: "Glass Horizon", artists: [{ name: "Kilowatt Youth" }], album: "Sunroom", durationSecs: 187 },
+	{ videoId: "vid-003", title: "Paper Moons", artists: [{ name: "Vela Ortiz" }], album: "Paper Moons", durationSecs: 231 },
+	{ videoId: "vid-004", title: "After the Rain", artists: [{ name: "Night Bloom" }], album: "Low Tide", durationSecs: 198 },
+	{ videoId: "vid-005", title: "Static Bloom", artists: [{ name: "Lume Foster" }], album: "Static Bloom", durationSecs: 176 },
+	{ videoId: "vid-006", title: "Midnight Freight", artists: [{ name: "Kilowatt Youth" }, { name: "Vela Ortiz" }], album: "Sunroom", durationSecs: 245 },
+	{ videoId: "vid-007", title: "Low Tide", artists: [{ name: "Night Bloom" }], album: "Low Tide", durationSecs: 203 },
+	{ videoId: "vid-008", title: "Amber Signal", artists: [{ name: "Vela Ortiz" }], album: "Paper Moons", durationSecs: 220 },
+	{ videoId: "vid-009", title: "Halflight", artists: [{ name: "Lume Foster" }], album: "Static Bloom", durationSecs: 192 },
+	{ videoId: "vid-010", title: "Radio Silence", artists: [{ name: "Night Bloom" }], album: "Low Tide", durationSecs: 210 }
 ].map((s) => ({ ...s, thumbnailUrl: placeholderArt(s.videoId, s.title) }));
 
 const albumsCatalog: AlbumResult[] = [
-	{ browseId: "album-static-bloom", title: "Static Bloom", artists: ["Lume Foster"], year: "2024" },
-	{ browseId: "album-sunroom", title: "Sunroom", artists: ["Kilowatt Youth"], year: "2023" },
-	{ browseId: "album-paper-moons", title: "Paper Moons", artists: ["Vela Ortiz"], year: "2022" },
-	{ browseId: "album-low-tide", title: "Low Tide", artists: ["Night Bloom"], year: "2024" }
+	{ browseId: "album-static-bloom", title: "Static Bloom", artists: [{ name: "Lume Foster" }], year: "2024" },
+	{ browseId: "album-sunroom", title: "Sunroom", artists: [{ name: "Kilowatt Youth" }], year: "2023" },
+	{ browseId: "album-paper-moons", title: "Paper Moons", artists: [{ name: "Vela Ortiz" }], year: "2022" },
+	{ browseId: "album-low-tide", title: "Low Tide", artists: [{ name: "Night Bloom" }], year: "2024" }
 ].map((a) => ({ ...a, thumbnailUrl: placeholderArt(a.browseId, a.title) }));
 
 const playlistsCatalog: PlaylistResult[] = [
@@ -160,8 +160,8 @@ export function search(query: string, filter?: SearchFilter): SearchResults {
 	const q = query.trim();
 	if (!q) return { songs: [], albums: [], artists: [], playlists: [] };
 
-	const songs = filter && filter !== "songs" ? [] : songsCatalog.filter((s) => matches(s.title, q) || s.artists.some((a) => matches(a, q)));
-	const albums = filter && filter !== "albums" ? [] : albumsCatalog.filter((a) => matches(a.title, q) || a.artists.some((x) => matches(x, q)));
+	const songs = filter && filter !== "songs" ? [] : songsCatalog.filter((s) => matches(s.title, q) || s.artists.some((a) => matches(a.name, q)));
+	const albums = filter && filter !== "albums" ? [] : albumsCatalog.filter((a) => matches(a.title, q) || a.artists.some((x) => matches(x.name, q)));
 	const artists = filter && filter !== "artists" ? [] : artistsCatalog.filter((a) => matches(a.name, q));
 	const playlists = filter && filter !== "playlists" ? [] : playlistsCatalog.filter((p) => matches(p.title, q));
 
@@ -203,8 +203,8 @@ export function getArtist(browseId: string): Artist {
 	const meta = artistsCatalog.find((a) => a.browseId === browseId) ?? artistsCatalog[0];
 	return {
 		...meta,
-		topSongs: songsCatalog.filter((s) => s.artists.includes(meta.name)),
-		albums: albumsCatalog.filter((a) => a.artists.includes(meta.name))
+		topSongs: songsCatalog.filter((s) => s.artists.some((x) => x.name === meta.name)),
+		albums: albumsCatalog.filter((a) => a.artists.some((x) => x.name === meta.name))
 	};
 }
 

@@ -28,10 +28,17 @@ export interface DeviceFlowInfo {
 
 export type SearchFilter = "songs" | "albums" | "artists" | "playlists";
 
+// An artist credit as sent by the backend (ytm-innertube ArtistRef): a display
+// name plus an optional channel/browse id.
+export interface ArtistRef {
+	name: string;
+	id?: string | null;
+}
+
 export interface SongResult {
 	videoId: string;
 	title: string;
-	artists: string[];
+	artists: ArtistRef[];
 	album?: string;
 	durationSecs?: number;
 	thumbnailUrl?: string;
@@ -40,7 +47,7 @@ export interface SongResult {
 export interface AlbumResult {
 	browseId: string;
 	title: string;
-	artists: string[];
+	artists: ArtistRef[];
 	year?: string;
 	thumbnailUrl?: string;
 }
@@ -84,7 +91,7 @@ export interface HomeFeed {
 export interface Album {
 	browseId: string;
 	title: string;
-	artists: string[];
+	artists: ArtistRef[];
 	year?: string;
 	thumbnailUrl?: string;
 	tracks: SongResult[];
@@ -109,7 +116,7 @@ export interface Playlist {
 export interface QueueTrack {
 	videoId: string;
 	title: string;
-	artists: string[];
+	artists: ArtistRef[];
 	thumbnailUrl?: string;
 	durationSecs?: number;
 }

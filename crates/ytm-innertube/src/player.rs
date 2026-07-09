@@ -85,7 +85,10 @@ pub(crate) fn parse_player_response(
     }
 
     audio.sort_by_key(|format| std::cmp::Reverse(number_u64(format.get("bitrate")).unwrap_or(0)));
-    let chosen = [141, 251, 140]
+    // Prefer AAC (141=256k, 140=128k) over Opus/WebM (251): the app plays
+    // resolved streams in an HTMLAudioElement, and WKWebView (macOS Safari
+    // engine) can't decode Opus-in-WebM. Opus stays as a last-resort fallback.
+    let chosen = [141, 140, 251]
         .iter()
         .find_map(|itag| {
             audio
@@ -271,7 +274,7 @@ mod tests {
         else {
             panic!("expected stream");
         };
-        assert_eq!(stream.itag, 251);
+        assert_eq!(stream.itag, 140); // AAC preferred over the 251 opus in the fixture
         assert!(stream.url.as_deref().unwrap_or("").starts_with("https://"));
         assert!(!stream.signature_cipher);
         assert!(!stream.sabr_only);

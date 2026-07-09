@@ -194,7 +194,6 @@ class AppState {
 	 * stream and plays it in-app on the local <audio> element.
 	 */
 	async playSong(song: SongResult) {
-		const q = await getWatchQueue(song.videoId);
 		const fallback: QueueTrack = {
 			videoId: song.videoId,
 			title: song.title,
@@ -202,18 +201,40 @@ class AppState {
 			thumbnailUrl: song.thumbnailUrl,
 			durationSecs: song.durationSecs
 		};
-		this.queue = q.length > 0 ? q : [fallback];
 
 		if (this.connectedDevice) {
+			// Cast path: playback happens on the device, so queue-fetch latency
+			// is fine to await up front.
+			const q = await getWatchQueue(song.videoId);
+			this.queue = q.length > 0 ? q : [fallback];
 			this.queueIndex = Math.max(0, this.queue.findIndex((t) => t.videoId === song.videoId));
 			await castPlay(
 				song.videoId,
 				this.queue.map((t) => t.videoId)
 			);
-		} else {
-			const idx = Math.max(0, this.queue.findIndex((t) => t.videoId === song.videoId));
-			await this.playLocalAt(idx);
+			return;
 		}
+
+		// Local path: start playback with minimal latency. Awaiting the watch
+		// queue first would put a second network round-trip between the click and
+		// audio.play(), pushing play() outside WKWebView's user-gesture window so
+		// it gets blocked. Play immediately, then enrich the queue in the
+		// background for auto-advance / next.
+		this.queue = [fallback];
+		this.queueIndex = 0;
+		await this.playLocalAt(0);
+
+		void getWatchQueue(song.videoId)
+			.then((q) => {
+				if (q.length === 0) return;
+				// Only adopt the radio queue if we're still on this track.
+				if (this.queue[this.queueIndex]?.videoId !== song.videoId) return;
+				this.queue = q;
+				this.queueIndex = Math.max(0, q.findIndex((t) => t.videoId === song.videoId));
+			})
+			.catch(() => {
+				/* queue enrichment is best-effort; playback already started */
+			});
 	}
 
 	async togglePlayPause() {
