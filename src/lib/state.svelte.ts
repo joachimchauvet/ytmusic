@@ -19,6 +19,7 @@ import {
 	castStartDiscovery,
 	getHome,
 	getWatchQueue,
+	signInWithCookie,
 	onAuthChanged,
 	onCastDevices,
 	onCastStatus,
@@ -231,6 +232,20 @@ class AppState {
 	cancelDeviceFlow() {
 		this.deviceFlow = null;
 		this.stopPolling();
+	}
+
+	// ---------- auth cookie flow ----------
+
+	async signInWithCookie(cookie: string) {
+		this.authBusy = true;
+		this.authError = null;
+		try {
+			this.auth = await signInWithCookie(cookie);
+		} catch (err) {
+			this.authError = err instanceof Error ? err.message : String(err);
+		} finally {
+			this.authBusy = false;
+		}
 	}
 
 	async signOut() {

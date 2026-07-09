@@ -1,12 +1,27 @@
 <script lang="ts">
 	import { appState } from "$lib/state.svelte";
 
+	type Method = null | "cookie" | "oauth";
+
+	let method = $state<Method>(null);
 	let clientId = $state("");
 	let clientSecret = $state("");
-	let showCredentialsForm = $state(false);
+	let cookie = $state("");
 
-	function beginSignIn() {
-		showCredentialsForm = true;
+	function chooseCookie() {
+		appState.authError = null;
+		method = "cookie";
+	}
+
+	function chooseOauth() {
+		appState.authError = null;
+		method = "oauth";
+	}
+
+	function submitCookie(e: Event) {
+		e.preventDefault();
+		if (!cookie.trim()) return;
+		void appState.signInWithCookie(cookie.trim());
 	}
 
 	function submitCredentials(e: Event) {
@@ -15,8 +30,9 @@
 		void appState.startDeviceFlow(clientId.trim(), clientSecret.trim());
 	}
 
-	function cancelSignIn() {
-		showCredentialsForm = false;
+	function back() {
+		method = null;
+		appState.authError = null;
 		appState.cancelDeviceFlow();
 	}
 </script>
@@ -69,10 +85,40 @@
 							<span class="spinner" aria-hidden="true"></span>
 							Waiting for confirmation…
 						</p>
-						<button class="secondary" onclick={cancelSignIn}>Cancel</button>
+						<button class="secondary" onclick={back}>Cancel</button>
 					</div>
-				{:else if showCredentialsForm}
-					<form class="credentials-form" onsubmit={submitCredentials}>
+				{:else if method === "cookie"}
+					<form class="auth-form" onsubmit={submitCookie}>
+						<label>
+							<span>Cookie header</span>
+							<textarea
+								bind:value={cookie}
+								rows="4"
+								placeholder="VISITOR_INFO1_LIVE=…; SID=…; HSID=…; SSID=…; APISID=…; SAPISID=…"
+								required
+							></textarea>
+						</label>
+						<div class="hint">
+							<p>Paste your signed-in <code>Cookie</code> header from a browser:</p>
+							<ol>
+								<li>Open <strong>music.youtube.com</strong> while signed in.</li>
+								<li>Open DevTools → <strong>Network</strong> tab.</li>
+								<li>Click any request to <strong>music.youtube.com</strong>.</li>
+								<li>Under Request Headers, copy the full <strong>Cookie</strong> value.</li>
+							</ol>
+						</div>
+						{#if appState.authError}
+							<p class="error">{appState.authError}</p>
+						{/if}
+						<div class="form-actions">
+							<button type="button" class="secondary" onclick={back}>Back</button>
+							<button type="submit" class="primary" disabled={appState.authBusy}>
+								{appState.authBusy ? "Signing in…" : "Sign in"}
+							</button>
+						</div>
+					</form>
+				{:else if method === "oauth"}
+					<form class="auth-form" onsubmit={submitCredentials}>
 						<label>
 							<span>OAuth client ID</span>
 							<input type="text" bind:value={clientId} placeholder="xxxxxxxx.apps.googleusercontent.com" required />
@@ -89,14 +135,25 @@
 							<p class="error">{appState.authError}</p>
 						{/if}
 						<div class="form-actions">
-							<button type="button" class="secondary" onclick={cancelSignIn}>Cancel</button>
+							<button type="button" class="secondary" onclick={back}>Back</button>
 							<button type="submit" class="primary" disabled={appState.authBusy}>
 								{appState.authBusy ? "Starting…" : "Continue"}
 							</button>
 						</div>
 					</form>
 				{:else}
-					<button class="primary" onclick={beginSignIn}>Sign in</button>
+					<div class="method-picker">
+						<button class="method-card" onclick={chooseCookie}>
+							<span class="method-badge">Recommended</span>
+							<span class="method-title">Sign in with cookie</span>
+							<span class="method-desc">
+								Paste your browser's cookie header — the quickest way in, no setup required.
+							</span>
+						</button>
+						<button class="method-link" onclick={chooseOauth}>
+							Advanced: sign in with an OAuth client
+						</button>
+					</div>
 				{/if}
 			</div>
 		</div>
@@ -198,7 +255,71 @@
 		border-color: rgba(255, 255, 255, 0.24);
 	}
 
-	.credentials-form {
+	.method-picker {
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 14px;
+		width: 100%;
+		margin-top: 8px;
+	}
+
+	.method-card {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 6px;
+		text-align: left;
+		padding: 16px 18px;
+		border-radius: var(--radius-lg);
+		background: var(--color-surface);
+		border: 1px solid var(--color-border);
+		transition: border-color 0.15s ease, background 0.15s ease;
+	}
+
+	.method-card:hover {
+		border-color: var(--color-accent);
+		background: rgba(240, 22, 58, 0.06);
+	}
+
+	.method-badge {
+		align-self: flex-start;
+		font-size: 10px;
+		font-weight: 700;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+		color: var(--color-accent);
+		background: rgba(240, 22, 58, 0.12);
+		padding: 3px 8px;
+		border-radius: var(--radius-pill);
+	}
+
+	.method-title {
+		font-size: 15px;
+		font-weight: 700;
+		color: var(--color-text);
+	}
+
+	.method-desc {
+		font-size: 12px;
+		color: var(--color-text-secondary);
+		line-height: 1.4;
+	}
+
+	.method-link {
+		align-self: center;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--color-text-secondary);
+		padding: 4px 8px;
+	}
+
+	.method-link:hover {
+		color: var(--color-text);
+		text-decoration: underline;
+	}
+
+	.auth-form {
 		display: flex;
 		flex-direction: column;
 		gap: 12px;
@@ -207,7 +328,7 @@
 		margin-top: 8px;
 	}
 
-	.credentials-form label {
+	.auth-form label {
 		display: flex;
 		flex-direction: column;
 		gap: 4px;
@@ -215,16 +336,27 @@
 		color: var(--color-text-secondary);
 	}
 
-	.credentials-form input {
+	.auth-form input,
+	.auth-form textarea {
 		padding: 8px 12px;
 		border-radius: var(--radius-sm);
 		background: var(--color-surface);
 		border: 1px solid var(--color-border);
 		font-size: 13px;
 		outline: none;
+		font-family: inherit;
+		color: var(--color-text);
 	}
 
-	.credentials-form input:focus {
+	.auth-form textarea {
+		resize: vertical;
+		min-height: 72px;
+		line-height: 1.4;
+		word-break: break-all;
+	}
+
+	.auth-form input:focus,
+	.auth-form textarea:focus {
 		border-color: var(--color-accent);
 	}
 
@@ -232,6 +364,27 @@
 		font-size: 11px;
 		color: var(--color-text-muted);
 		margin: 0;
+	}
+
+	.hint p {
+		margin: 0 0 4px;
+	}
+
+	.hint ol {
+		margin: 0;
+		padding-left: 16px;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+
+	.hint code {
+		font-family: ui-monospace, monospace;
+		font-size: 10px;
+		padding: 1px 4px;
+		border-radius: var(--radius-sm);
+		background: var(--color-surface);
+		border: 1px solid var(--color-border);
 	}
 
 	.error {

@@ -42,6 +42,11 @@ export async function authPollDeviceFlow(): Promise<AuthStatus> {
 	return invoke("auth_poll_device_flow");
 }
 
+export async function signInWithCookie(cookie: string): Promise<AuthStatus> {
+	if (!inTauri()) return mock.authSignInCookie(cookie);
+	return invoke("auth_sign_in_cookie", { cookie });
+}
+
 export async function authSignOut(): Promise<void> {
 	if (!inTauri()) return mock.authSignOut();
 	return invoke("auth_sign_out");

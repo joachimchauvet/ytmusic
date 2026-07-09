@@ -133,6 +133,17 @@ export function authPollDeviceFlow(): AuthStatus {
 	return authState;
 }
 
+export function authSignInCookie(_cookie: string): Promise<AuthStatus> {
+	// Simulate the backend validating the cookie and emitting auth://changed.
+	return new Promise((resolve) => {
+		setTimeout(() => {
+			authState = { state: "signedIn", account: fakeAccount };
+			authEmitter.emit(authState);
+			resolve(authState);
+		}, 600);
+	});
+}
+
 export function authSignOut(): void {
 	authState = { state: "signedOut" };
 	authEmitter.emit(authState);
