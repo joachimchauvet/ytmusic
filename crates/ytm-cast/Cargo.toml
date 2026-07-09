@@ -1,0 +1,12 @@
+[package]
+name = "ytm-cast"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rust_cast = "0.19"
+mdns-sd = "0.13"
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
