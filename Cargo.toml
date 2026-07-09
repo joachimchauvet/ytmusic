@@ -6,6 +6,7 @@ members = ["src-tauri", "crates/*"]
 # with `cargo build -p ytmusic` or `npm run tauri dev`.
 default-members = [
   "crates/ytm-innertube",
+  "crates/ytm-ytdlp",
   "crates/ytm-cast",
   "crates/ytm-lounge",
   "crates/ytm-cli",

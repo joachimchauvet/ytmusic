@@ -5643,6 +5643,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ytm-ytdlp"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ytmusic"
 version = "0.1.0"
 dependencies = [
@@ -5658,6 +5671,7 @@ dependencies = [
  "ytm-cast",
  "ytm-innertube",
  "ytm-lounge",
+ "ytm-ytdlp",
 ]
 
 [[package]]

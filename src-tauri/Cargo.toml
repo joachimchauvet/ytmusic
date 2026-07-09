@@ -21,6 +21,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 ytm-innertube = { path = "../crates/ytm-innertube" }
+ytm-ytdlp = { path = "../crates/ytm-ytdlp" }
 ytm-cast = { path = "../crates/ytm-cast" }
 ytm-lounge = { path = "../crates/ytm-lounge" }
 tokio = { workspace = true }

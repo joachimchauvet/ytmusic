@@ -596,14 +596,32 @@ async fn get_watch_queue(
 
 #[tauri::command]
 async fn resolve_stream(
-    state: State<'_, InnerTubeState>,
+    app: AppHandle,
     video_id: String,
 ) -> Result<PlayerStream, String> {
-    client_state(&state)
+    let bin_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("bin");
+    ytm_ytdlp::ensure(&bin_dir)
         .await
-        .get_player(&video_id)
+        .map_err(|e| e.to_string())?;
+    let program = ytm_ytdlp::program(&bin_dir);
+    let resolved = ytm_ytdlp::resolve(&program, &video_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(PlayerStream {
+        url: Some(resolved.url),
+        mime_type: resolved.mime_type,
+        itag: resolved.itag,
+        bitrate: resolved.bitrate_bps,
+        approx_duration_ms: resolved.duration_ms,
+        audio_sample_rate: None,
+        sabr_only: false,
+        requires_po_token: false,
+        signature_cipher: false,
+    })
 }
 
 #[tauri::command]
@@ -946,6 +964,35 @@ pub fn run() {
             app.manage(Arc::new(Mutex::new(DiscoveryState::new())));
             app.manage(CastState {
                 inner: Arc::new(Mutex::new(CastInner::new())),
+            });
+            let ytdlp_app = app.handle().clone();
+            tokio::spawn(async move {
+                let bin_dir = match ytdlp_app.path().app_data_dir() {
+                    Ok(dir) => dir.join("bin"),
+                    Err(err) => {
+                        tracing::warn!("failed to resolve app data dir for yt-dlp: {err}");
+                        return;
+                    }
+                };
+                let _ = ytdlp_app.emit(
+                    "ytdlp://state",
+                    serde_json::json!({ "phase": "downloading" }),
+                );
+                match ytm_ytdlp::ensure(&bin_dir).await {
+                    Ok(()) => {
+                        let _ = ytm_ytdlp::maybe_self_update(&bin_dir).await;
+                        let _ = ytdlp_app.emit(
+                            "ytdlp://state",
+                            serde_json::json!({ "phase": "ready" }),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = ytdlp_app.emit(
+                            "ytdlp://state",
+                            serde_json::json!({ "phase": "error", "message": err.to_string() }),
+                        );
+                    }
+                }
             });
             Ok(())
         })
