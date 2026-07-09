@@ -1,0 +1,23 @@
+{
+  "responseContext": {
+    "visitorData": "CgtloginFixture"
+  },
+  "playabilityStatus": {
+    "status": "LOGIN_REQUIRED",
+    "reason": "Sign in to confirm your age",
+    "errorScreen": {
+      "playerErrorMessageRenderer": {
+        "reason": {
+          "runs": [
+            { "text": "Sign in to confirm your age" }
+          ]
+        }
+      }
+    }
+  },
+  "videoDetails": {
+    "videoId": "login12345",
+    "title": "Login Required Fixture",
+    "lengthSeconds": "200"
+  }
+}

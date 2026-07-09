@@ -74,6 +74,7 @@ TypeScript mirrors live in `src/lib/api.ts` + `src/lib/types.ts`.
 auth_status() -> { state: "signedOut" | "pending" | "signedIn", account?: { name } }
 auth_start_device_flow(clientId, clientSecret) -> { verificationUrl, userCode }
 auth_poll_device_flow() -> AuthStatus            // resolves when user finishes
+auth_sign_in_cookie(cookie) -> AuthStatus         // fallback raw Cookie header auth
 auth_sign_out()
 
 // catalog (shapes mirror ytm-innertube model types)
@@ -83,6 +84,12 @@ get_album(browseId) -> Album
 get_artist(browseId) -> Artist
 get_playlist(browseId) -> Playlist
 get_watch_queue(videoId) -> Vec<QueueTrack>      // radio/up-next for a track
+
+// playback
+resolve_stream(videoId) -> PlayerStream
+// PlayerStream { url?, mimeType, itag, bitrate, approxDurationMs?,
+//                audioSampleRate?, sabrOnly, requiresPoToken,
+//                signatureCipher }
 
 // cast
 cast_start_discovery()                            // then event: cast://devices

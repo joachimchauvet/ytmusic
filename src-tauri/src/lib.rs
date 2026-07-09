@@ -10,14 +10,16 @@ use tokio::sync::{Mutex, RwLock};
 use ytm_cast::{CastDevice as YtmCastDevice, CastSession, DeviceEvent, Discovery};
 use ytm_innertube::{
     Album, Artist, Client, DeviceCode, HomeFeed, OAuthCredentials, Playlist, PollOutcome,
-    QueueTrack, SearchFilter, SearchResults, Token, TokenStore,
+    PlayerStream, QueueTrack, SearchFilter, SearchResults, Token, TokenStore,
 };
 use ytm_lounge::{LoungeEvent, LoungeSession, PlaybackState};
 
 const TOKEN_FILE: &str = "token.json";
+const COOKIE_FILE: &str = "cookie.json";
 
 struct FileTokenStore {
     path: PathBuf,
+    cookie_path: PathBuf,
     credentials: StdRwLock<Option<StoredCredentials>>,
 }
 
@@ -34,10 +36,16 @@ struct StoredAuth {
     token: Token,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCookie {
+    cookie: String,
+}
+
 impl FileTokenStore {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, cookie_path: PathBuf) -> Self {
         Self {
             path,
+            cookie_path,
             credentials: StdRwLock::new(None),
         }
     }
@@ -62,9 +70,48 @@ impl FileTokenStore {
     }
 
     fn clear(&self) {
+        self.clear_oauth();
+        self.clear_cookie();
+    }
+
+    fn clear_oauth(&self) {
         if let Err(err) = fs::remove_file(&self.path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!("failed to remove token file: {err}");
+            }
+        }
+    }
+
+    fn load_cookie(&self) -> Option<StoredCookie> {
+        let serialized = fs::read_to_string(&self.cookie_path).ok()?;
+        serde_json::from_str(&serialized)
+            .map_err(|err| tracing::warn!("failed to parse stored cookie auth: {err}"))
+            .ok()
+    }
+
+    fn store_cookie(&self, cookie: String) {
+        let serialized = match serde_json::to_string(&StoredCookie { cookie }) {
+            Ok(serialized) => serialized,
+            Err(err) => {
+                tracing::warn!("failed to serialize cookie file: {err}");
+                return;
+            }
+        };
+        if let Some(parent) = self.cookie_path.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                tracing::warn!("failed to create cookie directory: {err}");
+                return;
+            }
+        }
+        if let Err(err) = fs::write(&self.cookie_path, serialized) {
+            tracing::warn!("failed to write cookie file: {err}");
+        }
+    }
+
+    fn clear_cookie(&self) {
+        if let Err(err) = fs::remove_file(&self.cookie_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("failed to remove cookie file: {err}");
             }
         }
     }
@@ -113,6 +160,7 @@ impl TokenStore for FileTokenStore {
                 return;
             }
         }
+        self.clear_cookie();
         if let Err(err) = fs::write(&self.path, serialized) {
             tracing::warn!("failed to write token file: {err}");
         }
@@ -341,7 +389,22 @@ fn token_store_for(app: &tauri::App) -> Result<Arc<FileTokenStore>, Box<dyn std:
     let dir = app.path().app_config_dir()?;
     fs::create_dir_all(&dir)?;
     // TODO: use macOS Keychain instead of a plain file.
-    Ok(Arc::new(FileTokenStore::new(dir.join(TOKEN_FILE))))
+    Ok(Arc::new(FileTokenStore::new(
+        dir.join(TOKEN_FILE),
+        dir.join(COOKIE_FILE),
+    )))
+}
+
+fn restore_cookie_or_signed_out(
+    stored_cookie: Option<StoredCookie>,
+) -> Result<(Client, AuthStatus), Box<dyn std::error::Error>> {
+    if let Some(stored_cookie) = stored_cookie {
+        match Client::with_cookie(stored_cookie.cookie) {
+            Ok(client) => return Ok((client, signed_in_status())),
+            Err(err) => tracing::warn!("failed to restore cookie auth: {err}"),
+        }
+    }
+    Ok((Client::new()?, signed_out_status()))
 }
 
 async fn client_state(state: &InnerTubeState) -> tokio::sync::RwLockReadGuard<'_, Client> {
@@ -433,6 +496,24 @@ async fn auth_poll_device_flow(
 }
 
 #[tauri::command]
+async fn auth_sign_in_cookie(
+    app: AppHandle,
+    state: State<'_, InnerTubeState>,
+    cookie: String,
+) -> Result<AuthStatus, String> {
+    let client = Client::with_cookie(cookie.clone()).map_err(|e| e.to_string())?;
+    state.token_store.clear_oauth();
+    state.token_store.store_cookie(cookie);
+    *state.client.write().await = client;
+    *state.pending_device_flow.lock().await = None;
+
+    let status = signed_in_status();
+    *state.auth.write().await = status.clone();
+    emit_auth_changed(&app, &status);
+    Ok(status)
+}
+
+#[tauri::command]
 async fn auth_sign_out(app: AppHandle, state: State<'_, InnerTubeState>) -> Result<(), String> {
     state.token_store.clear();
     *state.client.write().await = Client::new().map_err(|e| e.to_string())?;
@@ -509,6 +590,18 @@ async fn get_watch_queue(
     client_state(&state)
         .await
         .get_watch_queue(&video_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resolve_stream(
+    state: State<'_, InnerTubeState>,
+    video_id: String,
+) -> Result<PlayerStream, String> {
+    client_state(&state)
+        .await
+        .get_player(&video_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -820,6 +913,7 @@ pub fn run() {
         .setup(|app| {
             let token_store = token_store_for(app)?;
             let stored_auth = token_store.load_auth();
+            let stored_cookie = token_store.load_cookie();
             let (client, auth_status) = if let Some(stored_auth) = stored_auth {
                 let creds =
                     OAuthCredentials::new(stored_auth.client_id, stored_auth.client_secret);
@@ -828,6 +922,14 @@ pub fn run() {
                     Ok(client) => (client, signed_in_status()),
                     Err(err) => {
                         tracing::warn!("failed to restore oauth token: {err}");
+                        restore_cookie_or_signed_out(stored_cookie)?
+                    }
+                }
+            } else if let Some(stored_cookie) = stored_cookie {
+                match Client::with_cookie(stored_cookie.cookie) {
+                    Ok(client) => (client, signed_in_status()),
+                    Err(err) => {
+                        tracing::warn!("failed to restore cookie auth: {err}");
                         (Client::new()?, signed_out_status())
                     }
                 }
@@ -851,6 +953,7 @@ pub fn run() {
             auth_status,
             auth_start_device_flow,
             auth_poll_device_flow,
+            auth_sign_in_cookie,
             auth_sign_out,
             search,
             get_home,
@@ -858,6 +961,7 @@ pub fn run() {
             get_artist,
             get_playlist,
             get_watch_queue,
+            resolve_stream,
             cast_start_discovery,
             cast_connect,
             cast_disconnect,

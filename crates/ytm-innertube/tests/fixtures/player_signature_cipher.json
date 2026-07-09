@@ -1,0 +1,43 @@
+{
+  "responseContext": {
+    "visitorData": "CgtsigFixture"
+  },
+  "playabilityStatus": {
+    "status": "OK"
+  },
+  "streamingData": {
+    "expiresInSeconds": "21540",
+    "adaptiveFormats": [
+      {
+        "itag": 248,
+        "mimeType": "video/webm; codecs=\"vp9\"",
+        "bitrate": "2800000",
+        "width": 1920,
+        "height": 1080,
+        "approxDurationMs": "180000",
+        "url": "https://rr1---sn.example/videoplayback?itag=248"
+      },
+      {
+        "itag": 251,
+        "mimeType": "audio/webm; codecs=\"opus\"",
+        "bitrate": 160000,
+        "audioSampleRate": "48000",
+        "approxDurationMs": "180000",
+        "url": "https://rr1---sn.example/videoplayback?itag=251"
+      },
+      {
+        "itag": 141,
+        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+        "bitrate": "256000",
+        "audioSampleRate": "44100",
+        "approxDurationMs": "180000",
+        "signatureCipher": "s=encryptedSignature&sp=sig&url=https%3A%2F%2Frr1---sn.example%2Fvideoplayback%3Fitag%3D141%26expire%3D9999999999"
+      }
+    ]
+  },
+  "videoDetails": {
+    "videoId": "cipher12345",
+    "title": "Signature Cipher Fixture",
+    "lengthSeconds": "180"
+  }
+}

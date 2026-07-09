@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -37,6 +38,14 @@ enum Command {
         #[arg(required = true)]
         video_ids: Vec<String>,
     },
+    /// Resolve an audio stream URL for a YouTube video id.
+    Resolve {
+        video_id: String,
+        #[arg(long)]
+        cookie: Option<String>,
+        #[arg(long)]
+        play: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -67,6 +76,11 @@ async fn main() -> Result<()> {
         Command::Search { query, filter } => search(&query, filter).await,
         Command::Discover { seconds } => discover(seconds).await,
         Command::Cast { device, video_ids } => cast(&device, video_ids).await,
+        Command::Resolve {
+            video_id,
+            cookie,
+            play,
+        } => resolve(&video_id, cookie, play).await,
     }
 }
 
@@ -217,6 +231,104 @@ fn format_duration_u32(seconds: u32) -> String {
 fn format_duration(seconds: f64) -> String {
     let seconds = seconds.max(0.0).round() as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+async fn resolve(video_id: &str, cookie: Option<String>, play: bool) -> Result<()> {
+    let cookie = cookie.or_else(|| std::env::var("YTM_COOKIE").ok());
+    let client = match cookie {
+        Some(cookie) => Client::with_cookie(cookie).context("failed to create cookie client")?,
+        None => Client::new().context("failed to create InnerTube client")?,
+    };
+
+    let stream = match client.get_player(video_id).await {
+        Ok(stream) => stream,
+        Err(ytm_innertube::Error::PlayabilityError { status, reason }) => {
+            println!("Video is not playable (status {status}): {reason}");
+            return Ok(());
+        }
+        Err(err) => return Err(err).with_context(|| format!("resolve failed for {video_id:?}")),
+    };
+
+    print_resolved_stream(&stream);
+    if stream.signature_cipher {
+        println!(
+            "URL requires signature deciphering (not implemented yet) -- printing the undeciphered base URL for inspection."
+        );
+    }
+    match stream.url.as_deref() {
+        Some(url) => {
+            println!("{url}");
+            if play {
+                play_url(url).context("failed to launch player")?;
+            }
+        }
+        None if stream.sabr_only => println!(
+            "YouTube returned SABR-only streaming for every client we tried; direct playback isn't supported yet (would need a PO Token provider)."
+        ),
+        None if stream.requires_po_token => println!(
+            "YouTube appears to require a PO Token before exposing a direct playback URL."
+        ),
+        None => println!("No direct playback URL was returned."),
+    }
+
+    Ok(())
+}
+
+fn print_resolved_stream(stream: &ytm_innertube::PlayerStream) {
+    let mut flags = Vec::new();
+    if stream.sabr_only {
+        flags.push("sabr");
+    }
+    if stream.requires_po_token {
+        flags.push("po-token");
+    }
+    if stream.signature_cipher {
+        flags.push("sig-cipher");
+    }
+    let flags = if flags.is_empty() {
+        "-".to_string()
+    } else {
+        flags.join(",")
+    };
+    let duration = stream
+        .approx_duration_ms
+        .map(|ms| format_duration(ms as f64 / 1000.0))
+        .unwrap_or_default();
+    let rows = vec![vec![
+        stream.itag.to_string(),
+        stream.mime_type.clone(),
+        stream.bitrate.to_string(),
+        duration,
+        flags,
+    ]];
+    print_table(&["itag", "mime type", "bitrate", "duration", "flags"], &rows);
+}
+
+fn play_url(url: &str) -> Result<()> {
+    match ProcessCommand::new("mpv").arg(url).spawn() {
+        Ok(mut child) => {
+            child.wait().context("mpv failed")?;
+            return Ok(());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("failed to start mpv"),
+    }
+
+    match ProcessCommand::new("ffplay")
+        .arg("-nodisp")
+        .arg("-autoexit")
+        .arg(url)
+        .spawn()
+    {
+        Ok(mut child) => {
+            child.wait().context("ffplay failed")?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            println!("Neither mpv nor ffplay was found on PATH; resolved URL was printed above.");
+        }
+        Err(err) => return Err(err).context("failed to start ffplay"),
+    }
+    Ok(())
 }
 
 async fn discover(seconds: u64) -> Result<()> {

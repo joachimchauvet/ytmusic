@@ -11,11 +11,67 @@ use crate::model::{
     Album, Artist, HomeFeed, Playlist, QueueTrack, SearchFilter, SearchResults,
 };
 use crate::parse;
+use crate::player::{parse_player_response, PlayerFailure, PlayerParseOutcome, PlayerStream};
 
 const ORIGIN: &str = "https://music.youtube.com";
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1/";
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0";
+
+struct PlayerClientSpec {
+    label: &'static str,
+    host: &'static str,
+    client_name: &'static str,
+    client_version: &'static str,
+    client_name_header: &'static str,
+    user_agent: &'static str,
+    kind: PlayerClientKind,
+}
+
+enum PlayerClientKind {
+    AndroidVr,
+    TvHtml5,
+    WebRemix,
+}
+
+const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const TVHTML5_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+
+const PLAYER_CLIENTS: &[PlayerClientSpec] = &[
+    // ANDROID_VR: yt-dlp's default unauthenticated client; pinned before SABR-only regression.
+    // source: yt-dlp INNERTUBE_CLIENTS, observed 2026-07.
+    PlayerClientSpec {
+        label: "ANDROID_VR",
+        host: "www.youtube.com",
+        client_name: "ANDROID_VR",
+        client_version: "1.65.10",
+        client_name_header: "28",
+        user_agent: ANDROID_VR_USER_AGENT,
+        kind: PlayerClientKind::AndroidVr,
+    },
+    // TVHTML5: cookie-capable TV client and natural fallback for this app's TV OAuth flow.
+    // source: yt-dlp INNERTUBE_CLIENTS, observed 2026-07.
+    PlayerClientSpec {
+        label: "TVHTML5",
+        host: "www.youtube.com",
+        client_name: "TVHTML5",
+        client_version: "7.20260114.12.00",
+        client_name_header: "7",
+        user_agent: TVHTML5_USER_AGENT,
+        kind: PlayerClientKind::TvHtml5,
+    },
+    // WEB_REMIX: existing YouTube Music client, kept as a final compatibility fallback.
+    // source: yt-dlp INNERTUBE_CLIENTS, observed 2026-07.
+    PlayerClientSpec {
+        label: "WEB_REMIX",
+        host: "music.youtube.com",
+        client_name: "WEB_REMIX",
+        client_version: "",
+        client_name_header: "67",
+        user_agent: USER_AGENT,
+        kind: PlayerClientKind::WebRemix,
+    },
+];
 
 /// Selected authentication mode for a [`Client`].
 enum Auth {
@@ -112,6 +168,48 @@ impl Client {
         json!({ "context": { "client": client, "user": {} } })
     }
 
+    fn player_context(&self, spec: &PlayerClientSpec) -> Value {
+        match spec.kind {
+            PlayerClientKind::AndroidVr => json!({
+                "client": {
+                    "clientName": spec.client_name,
+                    "clientVersion": spec.client_version,
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32,
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "userAgent": spec.user_agent,
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "user": {},
+            }),
+            PlayerClientKind::TvHtml5 => json!({
+                "client": {
+                    "clientName": spec.client_name,
+                    "clientVersion": spec.client_version,
+                    "userAgent": spec.user_agent,
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "user": {},
+            }),
+            PlayerClientKind::WebRemix => {
+                let mut client = json!({
+                    "clientName": spec.client_name,
+                    "clientVersion": self.client_version,
+                    "hl": "en",
+                    "gl": "US",
+                });
+                if let Some(v) = self.visitor_data().clone() {
+                    client["visitorData"] = json!(v);
+                }
+                json!({ "client": client, "user": {} })
+            }
+        }
+    }
+
     /// POST `body` to `endpoint` and return the parsed JSON response.
     async fn request(&self, endpoint: &str, body: Value) -> Result<Value> {
         // Merge the context into the request body.
@@ -158,6 +256,62 @@ impl Client {
             .and_then(Value::as_str)
         {
             *self.visitor_data() = Some(v.to_owned());
+        }
+
+        Ok(value)
+    }
+
+    async fn request_player_at(
+        &self,
+        spec: &PlayerClientSpec,
+        context: Value,
+        body: Value,
+    ) -> Result<Value> {
+        let mut full = json!({ "context": context });
+        if let (Some(obj), Value::Object(extra)) = (full.as_object_mut(), body) {
+            for (k, v) in extra {
+                obj.insert(k, v);
+            }
+        }
+
+        let origin = format!("https://{}", spec.host);
+        let url = format!("{origin}/youtubei/v1/player?prettyPrint=false");
+        let version_header = match spec.kind {
+            PlayerClientKind::WebRemix => self.client_version.as_str(),
+            PlayerClientKind::AndroidVr | PlayerClientKind::TvHtml5 => spec.client_version,
+        };
+        let mut req = self
+            .http
+            .post(&url)
+            .header("origin", &origin)
+            .header("referer", format!("{origin}/"))
+            .header("content-type", "application/json")
+            .header("x-goog-authuser", "0")
+            .header("x-youtube-client-name", spec.client_name_header)
+            .header("x-youtube-client-version", version_header)
+            .header(reqwest::header::USER_AGENT, spec.user_agent);
+
+        if matches!(spec.kind, PlayerClientKind::WebRemix) {
+            if let Some(v) = self.visitor_data().clone() {
+                req = req.header("x-goog-visitor-id", v);
+            }
+        }
+        req = self.apply_auth(req).await?;
+
+        let resp = req.json(&full).send().await?;
+        let status = resp.status();
+        let value: Value = resp.json().await?;
+
+        if !status.is_success() {
+            let message = value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed")
+                .to_owned();
+            return Err(Error::Api {
+                status: status.as_u16(),
+                message,
+            });
         }
 
         Ok(value)
@@ -255,6 +409,52 @@ impl Client {
         });
         let resp = self.request("next", body).await?;
         Ok(parse::watch::parse_watch_queue(&resp))
+    }
+
+    /// Resolve an audio stream for `video_id` via the InnerTube `player`
+    /// endpoint, trying the current ordered client-context fallback list.
+    pub async fn get_player(&self, video_id: &str) -> Result<PlayerStream> {
+        let mut last_failure = PlayerFailure {
+            status: "UNKNOWN".to_owned(),
+            reason: "player response did not produce a playable stream".to_owned(),
+        };
+        let total = PLAYER_CLIENTS.len();
+
+        for (idx, spec) in PLAYER_CLIENTS.iter().enumerate() {
+            let is_last = idx + 1 == total;
+            let body = json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            });
+            let resp = self
+                .request_player_at(spec, self.player_context(spec), body)
+                .await?;
+
+            match parse_player_response(&resp, is_last) {
+                Ok(PlayerParseOutcome::Stream(stream)) => return Ok(stream),
+                Ok(PlayerParseOutcome::DeadEnd(failure)) => {
+                    last_failure = failure;
+                }
+                Err(Error::PlayabilityError { status, reason }) => {
+                    last_failure = PlayerFailure { status, reason };
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(Error::PlayabilityError {
+            status: last_failure.status,
+            reason: format!(
+                "{} (tried {total} player client contexts: {})",
+                last_failure.reason,
+                PLAYER_CLIENTS
+                    .iter()
+                    .map(|spec| spec.label)
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            ),
+        })
     }
 }
 

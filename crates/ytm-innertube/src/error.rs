@@ -31,6 +31,17 @@ pub enum Error {
     /// pending device flow, malformed cookie, ...).
     #[error("authentication error: {0}")]
     Auth(String),
+
+    /// The `player` endpoint reported the video is not currently playable
+    /// (age/region/login-gated, removed, etc.) after exhausting every client
+    /// context we tried.
+    #[error("video not playable (status {status}): {reason}")]
+    PlayabilityError {
+        /// InnerTube playability status code.
+        status: String,
+        /// Human-readable reason extracted from the player response.
+        reason: String,
+    },
 }
 
 impl Error {
