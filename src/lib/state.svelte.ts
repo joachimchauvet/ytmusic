@@ -168,6 +168,9 @@ class AppState {
 		this.connectingId = device.id;
 		try {
 			await castConnect(device.id);
+			// Hand off from local to cast: stop local audio; cast:// events now
+			// own the now-playing status.
+			this.local.stop();
 			this.connectedDevice = device;
 			this.castPickerOpen = false;
 		} finally {
@@ -180,40 +183,142 @@ class AppState {
 		this.connectedDevice = null;
 		this.status = null;
 		this.queue = [];
+		this.queueIndex = 0;
 	}
 
 	// ---------- playback ----------
 
-	/** Casts a song, building its queue via get_watch_queue (radio/up-next). */
-	async playSong(song: Pick<SongResult, "videoId">) {
+	/**
+	 * Plays a song, building its queue via get_watch_queue (radio/up-next).
+	 * Routes to the CAST path when a device is connected, otherwise resolves the
+	 * stream and plays it in-app on the local <audio> element.
+	 */
+	async playSong(song: SongResult) {
 		const q = await getWatchQueue(song.videoId);
-		this.queue = q.length > 0 ? q : [];
-		await castPlay(
-			song.videoId,
-			q.map((t) => t.videoId)
-		);
+		const fallback: QueueTrack = {
+			videoId: song.videoId,
+			title: song.title,
+			artists: song.artists,
+			thumbnailUrl: song.thumbnailUrl,
+			durationSecs: song.durationSecs
+		};
+		this.queue = q.length > 0 ? q : [fallback];
+
+		if (this.connectedDevice) {
+			this.queueIndex = Math.max(0, this.queue.findIndex((t) => t.videoId === song.videoId));
+			await castPlay(
+				song.videoId,
+				this.queue.map((t) => t.videoId)
+			);
+		} else {
+			const idx = Math.max(0, this.queue.findIndex((t) => t.videoId === song.videoId));
+			await this.playLocalAt(idx);
+		}
 	}
 
 	async togglePlayPause() {
 		if (!this.status || !this.status.track) return;
-		if (this.status.state === "playing") await castPause();
-		else await castResume();
+		if (this.connectedDevice) {
+			if (this.status.state === "playing") await castPause();
+			else await castResume();
+		} else {
+			if (this.status.state === "playing") this.local.pause();
+			else await this.local.resume();
+		}
 	}
 
 	async next() {
-		await castNext();
+		if (this.connectedDevice) {
+			await castNext();
+		} else if (this.queueIndex < this.queue.length - 1) {
+			await this.playLocalAt(this.queueIndex + 1);
+		}
 	}
 
 	async previous() {
-		await castPrevious();
+		if (this.connectedDevice) {
+			await castPrevious();
+		} else if (this.queueIndex > 0) {
+			await this.playLocalAt(this.queueIndex - 1);
+		} else {
+			this.local.seek(0);
+		}
 	}
 
 	async seek(seconds: number) {
-		await castSeek(seconds);
+		if (this.connectedDevice) {
+			await castSeek(seconds);
+		} else {
+			this.local.seek(seconds);
+			this.patchLocalStatus({ positionSecs: seconds });
+		}
 	}
 
 	async setVolume(level0to1: number) {
-		await castSetVolume(level0to1);
+		this.localVolume = Math.max(0, Math.min(1, level0to1));
+		if (this.connectedDevice) {
+			await castSetVolume(level0to1);
+		} else {
+			this.local.setVolume(this.localVolume);
+			this.patchLocalStatus({ volume: this.localVolume });
+		}
+	}
+
+	dismissPlaybackError() {
+		this.playbackError = null;
+	}
+
+	// ---------- local playback internals ----------
+
+	/** Resolve + play the queue item at `index` on the local <audio> element. */
+	private async playLocalAt(index: number) {
+		if (index < 0 || index >= this.queue.length) return;
+		this.queueIndex = index;
+		const track = this.queue[index];
+		this.playbackError = null;
+		this.patchLocalStatus({
+			state: "buffering",
+			track,
+			positionSecs: 0,
+			durationSecs: track.durationSecs ?? 0
+		});
+		try {
+			const stream = await resolveStream(track.videoId);
+			if (!isLocallyPlayable(stream)) {
+				this.surfacePlaybackError("This track can't be streamed directly.");
+				return;
+			}
+			await this.local.load(resolveAudioSrc(stream), this.localVolume);
+		} catch (err) {
+			this.surfacePlaybackError(err instanceof Error ? err.message : String(err));
+		}
+	}
+
+	private async handleLocalEnded() {
+		if (this.queueIndex < this.queue.length - 1) {
+			await this.playLocalAt(this.queueIndex + 1);
+		} else {
+			this.patchLocalStatus({ state: "stopped", positionSecs: this.status?.durationSecs ?? 0 });
+		}
+	}
+
+	/** Merge a patch into the unified now-playing status (local target only). */
+	private patchLocalStatus(patch: Partial<CastStatus>) {
+		if (this.connectedDevice) return; // cast owns the status while connected
+		const base: CastStatus = this.status ?? {
+			deviceName: "This computer",
+			state: "idle",
+			positionSecs: 0,
+			durationSecs: 0,
+			volume: this.localVolume
+		};
+		this.status = { ...base, ...patch };
+	}
+
+	private surfacePlaybackError(message: string) {
+		if (this.connectedDevice) return;
+		this.playbackError = message;
+		this.patchLocalStatus({ state: "stopped" });
 	}
 
 	toggleQueuePanel() {

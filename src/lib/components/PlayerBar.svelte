@@ -43,6 +43,15 @@
 </script>
 
 <footer class="player-bar">
+	{#if appState.playbackError}
+		<div class="playback-error" role="alert">
+			<span>{appState.playbackError}</span>
+			<button class="dismiss" aria-label="Dismiss" onclick={() => appState.dismissPlaybackError()}>
+				<svg viewBox="0 0 24 24" fill="currentColor"><path d="m6.4 5 12.6 12.6-1.4 1.4L5 6.4 6.4 5Zm12.6 1.4L6.4 19 5 17.6 17.6 5 19 6.4Z" /></svg>
+			</button>
+		</div>
+	{/if}
+
 	<div class="now-playing">
 		<Thumb src={track?.thumbnailUrl} alt={track?.title ?? "Nothing playing"} size="56px" />
 		<div class="meta">
@@ -137,6 +146,7 @@
 
 <style>
 	.player-bar {
+		position: relative;
 		height: var(--player-bar-height);
 		flex-shrink: 0;
 		display: grid;
@@ -153,6 +163,43 @@
 		align-items: center;
 		gap: 12px;
 		min-width: 0;
+	}
+
+	.playback-error {
+		position: absolute;
+		left: 50%;
+		bottom: calc(100% + 8px);
+		transform: translateX(-50%);
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		max-width: 90%;
+		padding: 8px 12px;
+		border-radius: var(--radius-pill);
+		background: rgba(240, 22, 58, 0.14);
+		border: 1px solid var(--color-accent);
+		color: var(--color-text);
+		font-size: 12px;
+		font-weight: 500;
+		box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+		z-index: 20;
+	}
+
+	.playback-error .dismiss {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--color-text-secondary);
+		flex-shrink: 0;
+	}
+
+	.playback-error .dismiss:hover {
+		color: var(--color-text);
+	}
+
+	.playback-error .dismiss svg {
+		width: 12px;
+		height: 12px;
 	}
 
 	.meta {

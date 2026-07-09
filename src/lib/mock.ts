@@ -261,8 +261,7 @@ function silentWavDataUri(seconds: number): string {
 	let binary = "";
 	const bytes = new Uint8Array(buffer);
 	for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-	const base64 = typeof btoa !== "undefined" ? btoa(binary) : Buffer.from(binary, "binary").toString("base64");
-	return `data:audio/wav;base64,${base64}`;
+	return `data:audio/wav;base64,${btoa(binary)}`;
 }
 
 const MOCK_STREAM_SECONDS = 5;
