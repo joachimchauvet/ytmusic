@@ -5,7 +5,11 @@ edition = "2021"
 
 [dependencies]
 rust_cast = { version = "0.19", features = ["thread_safe"] }
-rustls = "0.23"
+# `ring` feature is required: rust_cast compiles in both aws-lc-rs and ring, so
+# rustls can't pick a process-default provider automatically (it panics). We
+# build the config with an explicit ring provider (see session.rs), matching the
+# provider rust_cast's NoCertificateVerification verifier expects.
+rustls = { version = "0.23", features = ["ring"] }
 mdns-sd = "0.13"
 serde = { workspace = true }
 serde_json = { workspace = true }

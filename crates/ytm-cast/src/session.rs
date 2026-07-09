@@ -84,7 +84,14 @@ impl Device {
             .try_clone()
             .map_err(|e| CastError::Connect(e.to_string()))?;
 
-        let config = ClientConfig::builder()
+        // Build with an explicit ring provider rather than the process default:
+        // rust_cast pulls in both aws-lc-rs and ring, so the auto-default lookup
+        // in `ClientConfig::builder()` panics ("exactly one of ..."). ring matches
+        // what rust_cast's NoCertificateVerification verifier is built against.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| CastError::Connect(e.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
             .with_no_client_auth();
