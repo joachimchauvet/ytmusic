@@ -4,19 +4,11 @@
   "version": "0.1.0",
   "identifier": "dev.generativestudio.ytmusic",
   "build": {
-    "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
-    "frontendDist": "../build"
+    "frontendDist": "../dist-shim"
   },
   "app": {
-    "windows": [
-      {
-        "title": "YT Music",
-        "width": 1280,
-        "height": 820
-      }
-    ],
+    "withGlobalTauri": true,
+    "windows": [],
     "security": {
       "csp": null
     }
