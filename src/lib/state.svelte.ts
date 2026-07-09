@@ -19,12 +19,14 @@ import {
 	castStartDiscovery,
 	getHome,
 	getWatchQueue,
+	resolveStream,
 	signInWithCookie,
 	onAuthChanged,
 	onCastDevices,
 	onCastStatus,
 	search as apiSearch
 } from "./api";
+import { LocalPlayer, resolveAudioSrc, isLocallyPlayable } from "./player";
 import type {
 	AuthStatus,
 	CastDevice,
@@ -36,6 +38,9 @@ import type {
 	SearchResults,
 	SongResult
 } from "./types";
+
+/** Which target transport controls currently drive. */
+export type PlaybackTarget = "local" | "cast";
 
 class AppState {
 	// auth
@@ -55,6 +60,12 @@ class AppState {
 
 	// queue
 	queue = $state<QueueTrack[]>([]);
+	queueIndex = $state(0); // current position within `queue` (local playback)
+
+	// playback (local <audio>)
+	playbackError = $state<string | null>(null);
+	private localVolume = 0.7;
+	private local = new LocalPlayer();
 
 	// home
 	home = $state<HomeFeed | null>(null);
@@ -69,6 +80,8 @@ class AppState {
 
 	currentTrackId = $derived(this.status?.track?.videoId ?? null);
 	connected = $derived(this.connectedDevice !== null);
+	/** LOCAL by default; CAST whenever a Chromecast is connected. */
+	playbackTarget = $derived<PlaybackTarget>(this.connectedDevice ? "cast" : "local");
 
 	private initialized = false;
 	private pollHandle: ReturnType<typeof setInterval> | null = null;
@@ -83,7 +96,24 @@ class AppState {
 			this.discovering = false;
 		});
 		onCastStatus((s) => {
-			this.status = s;
+			// Cast status is the source of truth only while a device is connected.
+			if (this.connectedDevice) this.status = s;
+		});
+
+		// Wire the local <audio> element into the unified now-playing status.
+		this.local.attach({
+			onLoadedMetadata: (d) => {
+				if (d > 0) this.patchLocalStatus({ durationSecs: d });
+			},
+			onTimeUpdate: (p) => this.patchLocalStatus({ positionSecs: p }),
+			onPlay: () => {
+				this.playbackError = null;
+				this.patchLocalStatus({ state: "playing" });
+			},
+			onPause: () => this.patchLocalStatus({ state: "paused" }),
+			onWaiting: () => this.patchLocalStatus({ state: "buffering" }),
+			onEnded: () => void this.handleLocalEnded(),
+			onError: (msg) => this.surfacePlaybackError(msg)
 		});
 
 		void this.refreshAuth();

@@ -16,6 +16,7 @@ import type {
 	HomeFeed,
 	Playlist,
 	PlaylistResult,
+	PlayerStream,
 	QueueTrack,
 	SearchFilter,
 	SearchResults,
@@ -226,6 +227,60 @@ export function getWatchQueue(videoId: string): QueueTrack[] {
 		thumbnailUrl,
 		durationSecs
 	}));
+}
+
+// ---------- playback ----------
+
+/** Builds a short, self-contained silent WAV data URI so local playback is
+ * demoable in the browser (no Tauri, no network). Real streams come from the
+ * `resolve_stream` command. */
+function silentWavDataUri(seconds: number): string {
+	const sampleRate = 8000;
+	const numSamples = sampleRate * seconds;
+	const dataSize = numSamples * 2; // 16-bit mono
+	const buffer = new ArrayBuffer(44 + dataSize);
+	const view = new DataView(buffer);
+	const writeStr = (offset: number, s: string) => {
+		for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+	};
+	writeStr(0, "RIFF");
+	view.setUint32(4, 36 + dataSize, true);
+	writeStr(8, "WAVE");
+	writeStr(12, "fmt ");
+	view.setUint32(16, 16, true); // fmt chunk size
+	view.setUint16(20, 1, true); // PCM
+	view.setUint16(22, 1, true); // mono
+	view.setUint32(24, sampleRate, true);
+	view.setUint32(28, sampleRate * 2, true); // byte rate
+	view.setUint16(32, 2, true); // block align
+	view.setUint16(34, 16, true); // bits per sample
+	writeStr(36, "data");
+	view.setUint32(40, dataSize, true);
+	// samples remain zero => silence
+
+	let binary = "";
+	const bytes = new Uint8Array(buffer);
+	for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+	const base64 = typeof btoa !== "undefined" ? btoa(binary) : Buffer.from(binary, "binary").toString("base64");
+	return `data:audio/wav;base64,${base64}`;
+}
+
+const MOCK_STREAM_SECONDS = 5;
+let mockStreamUrl: string | null = null;
+
+export function resolveStream(_videoId: string): PlayerStream {
+	if (!mockStreamUrl) mockStreamUrl = silentWavDataUri(MOCK_STREAM_SECONDS);
+	return {
+		url: mockStreamUrl,
+		mimeType: "audio/wav",
+		itag: 251,
+		bitrate: 128000,
+		approxDurationMs: MOCK_STREAM_SECONDS * 1000,
+		audioSampleRate: 8000,
+		sabrOnly: false,
+		requiresPoToken: false,
+		signatureCipher: false
+	};
 }
 
 // ---------- cast ----------

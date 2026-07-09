@@ -16,6 +16,7 @@ import type {
 	DeviceFlowInfo,
 	HomeFeed,
 	Playlist,
+	PlayerStream,
 	QueueTrack,
 	SearchFilter,
 	SearchResults
@@ -82,6 +83,13 @@ export async function getPlaylist(browseId: string): Promise<Playlist> {
 export async function getWatchQueue(videoId: string): Promise<QueueTrack[]> {
 	if (!inTauri()) return mock.getWatchQueue(videoId);
 	return invoke("get_watch_queue", { videoId });
+}
+
+// ---------- playback ----------
+
+export async function resolveStream(videoId: string): Promise<PlayerStream> {
+	if (!inTauri()) return mock.resolveStream(videoId);
+	return invoke("resolve_stream", { videoId });
 }
 
 // ---------- cast ----------

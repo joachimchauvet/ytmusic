@@ -114,6 +114,24 @@ export interface QueueTrack {
 	durationSecs?: number;
 }
 
+// ---------- playback ----------
+
+// Mirror of the `resolve_stream(videoId) -> PlayerStream` command. `url` is a
+// directly-playable, pre-signed stream URL (Android VR client). When `url` is
+// null, or any of `sabrOnly` / `requiresPoToken` / `signatureCipher` is true,
+// the track can't be streamed directly and local playback is unavailable.
+export interface PlayerStream {
+	url?: string | null;
+	mimeType: string;
+	itag: number;
+	bitrate?: number;
+	approxDurationMs?: number;
+	audioSampleRate?: number;
+	sabrOnly: boolean;
+	requiresPoToken: boolean;
+	signatureCipher: boolean;
+}
+
 // ---------- cast ----------
 
 export interface CastDevice {
