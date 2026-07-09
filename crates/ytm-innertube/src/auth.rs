@@ -81,10 +81,7 @@ impl Token {
         Token {
             access_token: raw.access_token.clone(),
             refresh_token,
-            token_type: raw
-                .token_type
-                .clone()
-                .unwrap_or_else(default_bearer),
+            token_type: raw.token_type.clone().unwrap_or_else(default_bearer),
             scope: raw.scope.clone().unwrap_or_default(),
             expires_at: now_secs() + raw.expires_in.unwrap_or(0),
         }
@@ -187,7 +184,10 @@ impl OAuthCredentials {
         let resp = http
             .post(DEVICE_CODE_URL)
             .header(reqwest::header::USER_AGENT, OAUTH_USER_AGENT)
-            .form(&[("client_id", self.client_id.as_str()), ("scope", OAUTH_SCOPE)])
+            .form(&[
+                ("client_id", self.client_id.as_str()),
+                ("scope", OAUTH_SCOPE),
+            ])
             .send()
             .await?;
         let status = resp.status();

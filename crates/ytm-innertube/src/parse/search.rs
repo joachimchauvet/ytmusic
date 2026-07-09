@@ -246,7 +246,10 @@ pub(crate) fn parse_search(root: &Value, filter: Option<SearchFilter>) -> Search
             out.albums = items.iter().filter_map(|m| parse_album_result(m)).collect();
         }
         Some(SearchFilter::Artists) => {
-            out.artists = items.iter().filter_map(|m| parse_artist_result(m)).collect();
+            out.artists = items
+                .iter()
+                .filter_map(|m| parse_artist_result(m))
+                .collect();
         }
         Some(SearchFilter::Playlists) => {
             out.playlists = items

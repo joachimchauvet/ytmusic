@@ -71,9 +71,7 @@ pub(crate) fn parse_duration(s: &str) -> Option<u32> {
 /// `true` if a string looks like a `M:SS` duration.
 pub(crate) fn looks_like_duration(s: &str) -> bool {
     let s = s.trim();
-    !s.is_empty()
-        && s.contains(':')
-        && s.chars().all(|c| c.is_ascii_digit() || c == ':')
+    !s.is_empty() && s.contains(':') && s.chars().all(|c| c.is_ascii_digit() || c == ':')
 }
 
 /// The `browseId` reachable from a run/item's `navigationEndpoint`.
@@ -138,8 +136,19 @@ fn is_probably_artist(s: &str) -> bool {
     }
     let lower = s.to_ascii_lowercase();
     const METADATA: &[&str] = &[
-        "song", "songs", "album", "single", "ep", "video", "views", "view", "likes", "plays",
-        "subscribers", "playlist", "profile",
+        "song",
+        "songs",
+        "album",
+        "single",
+        "ep",
+        "video",
+        "views",
+        "view",
+        "likes",
+        "plays",
+        "subscribers",
+        "playlist",
+        "profile",
     ];
     // e.g. "1.2M views", "1,234 plays"
     if METADATA
@@ -186,7 +195,11 @@ mod tests {
         let first = &results.artists[0];
         assert!(!first.browse_id.is_empty());
         assert!(!first.name.is_empty());
-        assert!(first.thumbnail_url.as_deref().unwrap_or("").starts_with("http"));
+        assert!(first
+            .thumbnail_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("http"));
     }
 
     #[test]

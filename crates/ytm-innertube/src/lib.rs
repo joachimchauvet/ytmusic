@@ -51,7 +51,7 @@ pub use auth::{CookieAuth, DeviceCode, OAuthCredentials, PollOutcome, Token, Tok
 pub use client::Client;
 pub use error::{Error, Result};
 pub use model::{
-    Album, AlbumRef, AlbumResult, Artist, ArtistRef, ArtistResult, HomeFeed, HomeItem,
-    HomeSection, Playlist, PlaylistResult, QueueTrack, SearchFilter, SearchResults, SongResult,
+    Album, AlbumRef, AlbumResult, Artist, ArtistRef, ArtistResult, HomeFeed, HomeItem, HomeSection,
+    Playlist, PlaylistResult, QueueTrack, SearchFilter, SearchResults, SongResult,
 };
 pub use player::PlayerStream;

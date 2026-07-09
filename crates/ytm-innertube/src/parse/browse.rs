@@ -51,10 +51,7 @@ fn tracks(root: &Value) -> Vec<SongResult> {
 
 /// Header title from either the responsive or immersive/visual header.
 fn header_title(header: &Value) -> Option<String> {
-    header
-        .get("title")
-        .and_then(run_text)
-        .map(str::to_owned)
+    header.get("title").and_then(run_text).map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------

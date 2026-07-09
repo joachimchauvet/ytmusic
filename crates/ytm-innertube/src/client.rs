@@ -7,9 +7,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::auth::{CookieAuth, OAuthCredentials, Token, TokenStore};
 use crate::error::{Error, Result};
-use crate::model::{
-    Album, Artist, HomeFeed, Playlist, QueueTrack, SearchFilter, SearchResults,
-};
+use crate::model::{Album, Artist, HomeFeed, Playlist, QueueTrack, SearchFilter, SearchResults};
 use crate::parse;
 use crate::player::{parse_player_response, PlayerFailure, PlayerParseOutcome, PlayerStream};
 
@@ -29,15 +27,43 @@ struct PlayerClientSpec {
 }
 
 enum PlayerClientKind {
+    AndroidMusic,
+    IosMusic,
     AndroidVr,
     TvHtml5,
     WebRemix,
 }
 
+const ANDROID_MUSIC_USER_AGENT: &str =
+    "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip";
+const IOS_MUSIC_USER_AGENT: &str =
+    "com.google.ios.youtubemusic/7.27.0 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)";
 const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const TVHTML5_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
 
 const PLAYER_CLIENTS: &[PlayerClientSpec] = &[
+    // ANDROID_MUSIC: YouTube Music Android app client, needed for licensed Art Tracks.
+    // source: yt-dlp INNERTUBE_CLIENTS, observed 2026-07.
+    PlayerClientSpec {
+        label: "ANDROID_MUSIC",
+        host: "music.youtube.com",
+        client_name: "ANDROID_MUSIC",
+        client_version: "7.27.52",
+        client_name_header: "21",
+        user_agent: ANDROID_MUSIC_USER_AGENT,
+        kind: PlayerClientKind::AndroidMusic,
+    },
+    // IOS_MUSIC: YouTube Music iOS app client, needed for licensed Art Tracks.
+    // source: yt-dlp INNERTUBE_CLIENTS, observed 2026-07.
+    PlayerClientSpec {
+        label: "IOS_MUSIC",
+        host: "music.youtube.com",
+        client_name: "IOS_MUSIC",
+        client_version: "7.27.0",
+        client_name_header: "26",
+        user_agent: IOS_MUSIC_USER_AGENT,
+        kind: PlayerClientKind::IosMusic,
+    },
     // ANDROID_VR: yt-dlp's default unauthenticated client; pinned before SABR-only regression.
     // source: yt-dlp INNERTUBE_CLIENTS, observed 2026-07.
     PlayerClientSpec {
@@ -125,9 +151,7 @@ impl Client {
     }
 
     fn with_auth(auth: Option<Auth>) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()?;
+        let http = reqwest::Client::builder().user_agent(USER_AGENT).build()?;
         Ok(Client {
             http,
             client_version: current_client_version(),
@@ -170,6 +194,33 @@ impl Client {
 
     fn player_context(&self, spec: &PlayerClientSpec) -> Value {
         match spec.kind {
+            PlayerClientKind::AndroidMusic => json!({
+                "client": {
+                    "clientName": spec.client_name,
+                    "clientVersion": spec.client_version,
+                    "androidSdkVersion": 30,
+                    "userAgent": spec.user_agent,
+                    "osName": "Android",
+                    "osVersion": "11",
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "user": {},
+            }),
+            PlayerClientKind::IosMusic => json!({
+                "client": {
+                    "clientName": spec.client_name,
+                    "clientVersion": spec.client_version,
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "userAgent": spec.user_agent,
+                    "osName": "iPhone",
+                    "osVersion": "18.1.0.22B83",
+                    "hl": "en",
+                    "gl": "US",
+                },
+                "user": {},
+            }),
             PlayerClientKind::AndroidVr => json!({
                 "client": {
                     "clientName": spec.client_name,
@@ -278,7 +329,10 @@ impl Client {
         let url = format!("{origin}/youtubei/v1/player?prettyPrint=false");
         let version_header = match spec.kind {
             PlayerClientKind::WebRemix => self.client_version.as_str(),
-            PlayerClientKind::AndroidVr | PlayerClientKind::TvHtml5 => spec.client_version,
+            PlayerClientKind::AndroidMusic
+            | PlayerClientKind::IosMusic
+            | PlayerClientKind::AndroidVr
+            | PlayerClientKind::TvHtml5 => spec.client_version,
         };
         let mut req = self
             .http
@@ -317,10 +371,7 @@ impl Client {
         Ok(value)
     }
 
-    async fn apply_auth(
-        &self,
-        req: reqwest::RequestBuilder,
-    ) -> Result<reqwest::RequestBuilder> {
+    async fn apply_auth(&self, req: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
         match &self.auth {
             None => Ok(req),
             Some(Auth::Cookie(cookie)) => Ok(req
@@ -348,11 +399,7 @@ impl Client {
 
     /// Search the catalog. With no filter this returns a mix of result types;
     /// with a [`SearchFilter`] only the matching bucket is populated.
-    pub async fn search(
-        &self,
-        query: &str,
-        filter: Option<SearchFilter>,
-    ) -> Result<SearchResults> {
+    pub async fn search(&self, query: &str, filter: Option<SearchFilter>) -> Result<SearchResults> {
         let mut body = json!({ "query": query });
         if let Some(f) = filter {
             body["params"] = json!(f.params());
@@ -414,10 +461,7 @@ impl Client {
     /// Resolve an audio stream for `video_id` via the InnerTube `player`
     /// endpoint, trying the current ordered client-context fallback list.
     pub async fn get_player(&self, video_id: &str) -> Result<PlayerStream> {
-        let mut last_failure = PlayerFailure {
-            status: "UNKNOWN".to_owned(),
-            reason: "player response did not produce a playable stream".to_owned(),
-        };
+        let mut failures = Vec::new();
         let total = PLAYER_CLIENTS.len();
 
         for (idx, spec) in PLAYER_CLIENTS.iter().enumerate() {
@@ -434,27 +478,59 @@ impl Client {
             match parse_player_response(&resp, is_last) {
                 Ok(PlayerParseOutcome::Stream(stream)) => return Ok(stream),
                 Ok(PlayerParseOutcome::DeadEnd(failure)) => {
-                    last_failure = failure;
+                    failures.push((spec.label, failure));
                 }
                 Err(Error::PlayabilityError { status, reason }) => {
-                    last_failure = PlayerFailure { status, reason };
+                    failures.push((spec.label, PlayerFailure { status, reason }));
                 }
                 Err(err) => return Err(err),
             }
         }
 
+        let failure = format_multi_client_failure(&failures);
         Err(Error::PlayabilityError {
-            status: last_failure.status,
-            reason: format!(
-                "{} (tried {total} player client contexts: {})",
-                last_failure.reason,
-                PLAYER_CLIENTS
-                    .iter()
-                    .map(|spec| spec.label)
-                    .collect::<Vec<_>>()
-                    .join(" -> ")
-            ),
+            status: failure.status,
+            reason: format!("{} (tried {total} player client contexts)", failure.reason),
         })
+    }
+}
+
+fn format_multi_client_failure(failures: &[(&str, PlayerFailure)]) -> PlayerFailure {
+    let details = if failures.is_empty() {
+        "no player client returned a usable response".to_owned()
+    } else {
+        failures
+            .iter()
+            .map(|(label, failure)| format!("{label}: {} ({})", failure.status, failure.reason))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    let has_login_required = failures
+        .iter()
+        .any(|(_, failure)| failure.status == "LOGIN_REQUIRED");
+    let all_unplayable = !failures.is_empty()
+        && failures
+            .iter()
+            .all(|(_, failure)| matches!(failure.status.as_str(), "UNPLAYABLE" | "ERROR"));
+
+    let (status, prefix) = if has_login_required {
+        (
+            "LOGIN_REQUIRED",
+            "sign-in may help; player client failures were",
+        )
+    } else if all_unplayable {
+        (
+            "UNPLAYABLE",
+            "all player client contexts reported unavailable/unplayable",
+        )
+    } else {
+        ("NO_PLAYABLE_STREAM", "player client failures were")
+    };
+
+    PlayerFailure {
+        status: status.to_owned(),
+        reason: format!("{prefix}: {details}"),
     }
 }
 
@@ -527,5 +603,76 @@ mod tests {
             client.context().pointer("/context/client/visitorData"),
             Some(&Value::String("visitor-after-poison".to_string()))
         );
+    }
+
+    #[test]
+    fn multi_client_failure_mentions_each_client_and_sign_in() {
+        let failure = format_multi_client_failure(&[
+            (
+                "ANDROID_MUSIC",
+                PlayerFailure {
+                    status: "LOGIN_REQUIRED".to_owned(),
+                    reason: "Sign in to confirm your age".to_owned(),
+                },
+            ),
+            (
+                "IOS_MUSIC",
+                PlayerFailure {
+                    status: "UNPLAYABLE".to_owned(),
+                    reason: "Video unavailable".to_owned(),
+                },
+            ),
+            (
+                "ANDROID_VR",
+                PlayerFailure {
+                    status: "SABR_ONLY".to_owned(),
+                    reason: "player response exposed SABR streaming only".to_owned(),
+                },
+            ),
+        ]);
+
+        assert_eq!(failure.status, "LOGIN_REQUIRED");
+        assert!(failure.reason.contains("sign-in may help"));
+        assert!(failure
+            .reason
+            .contains("ANDROID_MUSIC: LOGIN_REQUIRED (Sign in to confirm your age)"));
+        assert!(failure
+            .reason
+            .contains("IOS_MUSIC: UNPLAYABLE (Video unavailable)"));
+        assert!(failure
+            .reason
+            .contains("ANDROID_VR: SABR_ONLY (player response exposed SABR streaming only)"));
+    }
+
+    #[test]
+    fn multi_client_failure_all_unplayable_does_not_suggest_sign_in() {
+        let failure = format_multi_client_failure(&[
+            (
+                "ANDROID_MUSIC",
+                PlayerFailure {
+                    status: "UNPLAYABLE".to_owned(),
+                    reason: "Video unavailable".to_owned(),
+                },
+            ),
+            (
+                "IOS_MUSIC",
+                PlayerFailure {
+                    status: "UNPLAYABLE".to_owned(),
+                    reason: "This video is not available".to_owned(),
+                },
+            ),
+        ]);
+
+        assert_eq!(failure.status, "UNPLAYABLE");
+        assert!(failure
+            .reason
+            .contains("all player client contexts reported unavailable/unplayable"));
+        assert!(!failure.reason.contains("sign-in may help"));
+        assert!(failure
+            .reason
+            .contains("ANDROID_MUSIC: UNPLAYABLE (Video unavailable)"));
+        assert!(failure
+            .reason
+            .contains("IOS_MUSIC: UNPLAYABLE (This video is not available)"));
     }
 }

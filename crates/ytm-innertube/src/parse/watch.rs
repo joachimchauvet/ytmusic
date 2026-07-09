@@ -33,9 +33,7 @@ fn parse_queue_item(v: &Value) -> Option<QueueTrack> {
         .and_then(super::run_text)
         .unwrap_or_default()
         .to_owned();
-    let byline = r
-        .get("longBylineText")
-        .or_else(|| r.get("shortBylineText"));
+    let byline = r.get("longBylineText").or_else(|| r.get("shortBylineText"));
     let artists = byline
         .and_then(|b| b.get("runs"))
         .and_then(Value::as_array)
