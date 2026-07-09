@@ -242,9 +242,11 @@ async fn bind(inner: &Inner) -> Result<Vec<RawEvent>, LoungeError> {
         .query(&query)
         .header("Origin", ORIGIN)
         .header(LOUNGE_ID_HEADER, &token)
-        // A bind post can carry an empty body.
+        // The initial bind must carry `count=0` (as casttube/plaincast do). An
+        // empty body makes Google's Lounge server reject the request with HTTP
+        // 411 (Length Required).
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(String::new())
+        .body("count=0")
         .send()
         .await?;
 
