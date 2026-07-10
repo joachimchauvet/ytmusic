@@ -12,6 +12,11 @@
   },
   "permissions": [
     "core:default",
-    "core:event:default"
+    "core:event:default",
+    "allow-cast-list-devices",
+    "allow-cast-current",
+    "allow-cast-pause",
+    "allow-cast-resume",
+    "allow-cast-disconnect"
   ]
 }

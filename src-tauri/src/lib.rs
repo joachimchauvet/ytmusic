@@ -2,11 +2,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, Instant};
 use ytm_cast::{CastDevice, CastSession, DeviceEvent, Discovery};
-use ytm_lounge::LoungeSession;
 
 const SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15";
 
@@ -86,6 +85,8 @@ const BRIDGE_JS: &str = r#"
             try {
               await invoke('cast_current', {
                 videoId: current.videoId,
+                title: current.title || null,
+                artist: current.author || null,
                 positionSecs: current.positionSecs,
                 deviceId: device.id
               });
@@ -123,7 +124,6 @@ struct CastBridge {
 #[derive(Default)]
 struct CastBridgeInner {
     cast: Option<CastSession>,
-    lounge: Option<LoungeSession>,
     devices: HashMap<String, CastDevice>,
 }
 
@@ -168,23 +168,23 @@ async fn cast_list_devices(state: State<'_, CastBridge>) -> Result<Vec<CastDevic
 
 #[tauri::command]
 async fn cast_current(
+    app: tauri::AppHandle,
     state: State<'_, CastBridge>,
     video_id: String,
+    title: Option<String>,
+    artist: Option<String>,
     position_secs: f64,
     device_id: String,
 ) -> Result<(), String> {
-    let (addr, old_lounge, old_cast) = {
+    let (addr, old_cast) = {
         let mut inner = state.inner.lock().await;
         let addr = inner
             .devices
             .get(&device_id)
             .map(|device| device.addr)
             .ok_or_else(|| format!("Cast device {device_id:?} was not found; search again"))?;
-        (addr, inner.lounge.take(), inner.cast.take())
+        (addr, inner.cast.take())
     };
-    if let Some(session) = old_lounge {
-        session.disconnect();
-    }
     if let Some(session) = old_cast {
         session.disconnect();
     }
@@ -192,24 +192,30 @@ async fn cast_current(
     let cast = CastSession::connect(addr)
         .await
         .map_err(|error| error.to_string())?;
-    let screen_id = cast
-        .launch_youtube()
-        .await
-        .map_err(|error| error.to_string())?;
-    let token = ytm_lounge::get_lounge_token(&screen_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let lounge = LoungeSession::connect(screen_id, token.token)
-        .await
-        .map_err(|error| error.to_string())?;
-    lounge
-        .set_playlist(&video_id, &[], 0, position_secs)
+    let bin_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("could not locate app data directory: {error}"))?
+        .join("bin");
+    let program = ytm_ytdlp::program(&bin_dir);
+    let stream = match ytm_ytdlp::resolve(&program, &video_id).await {
+        Ok(stream) => stream,
+        Err(ytm_ytdlp::Error::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            ytm_ytdlp::ensure(&bin_dir)
+                .await
+                .map_err(|error| format!("could not install yt-dlp: {error}"))?;
+            ytm_ytdlp::resolve(&ytm_ytdlp::program(&bin_dir), &video_id)
+                .await
+                .map_err(|error| format!("could not resolve track audio: {error}"))?
+        }
+        Err(error) => return Err(format!("could not resolve track audio: {error}")),
+    };
+    cast.load_media(stream.url, stream.mime_type, title, artist, position_secs)
         .await
         .map_err(|error| error.to_string())?;
 
     {
         let mut inner = state.inner.lock().await;
-        inner.lounge = Some(lounge);
         inner.cast = Some(cast);
     }
     Ok(())
@@ -218,32 +224,29 @@ async fn cast_current(
 #[tauri::command]
 async fn cast_pause(state: State<'_, CastBridge>) -> Result<(), String> {
     let inner = state.inner.lock().await;
-    let lounge = inner
-        .lounge
+    let cast = inner
+        .cast
         .as_ref()
         .ok_or_else(|| "No active Cast session".to_string())?;
-    lounge.pause().await.map_err(|error| error.to_string())
+    cast.pause_media().await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn cast_resume(state: State<'_, CastBridge>) -> Result<(), String> {
     let inner = state.inner.lock().await;
-    let lounge = inner
-        .lounge
+    let cast = inner
+        .cast
         .as_ref()
         .ok_or_else(|| "No active Cast session".to_string())?;
-    lounge.play().await.map_err(|error| error.to_string())
+    cast.resume_media().await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn cast_disconnect(state: State<'_, CastBridge>) -> Result<(), String> {
-    let (lounge, cast) = {
+    let cast = {
         let mut inner = state.inner.lock().await;
-        (inner.lounge.take(), inner.cast.take())
+        inner.cast.take()
     };
-    if let Some(session) = lounge {
-        session.disconnect();
-    }
     if let Some(session) = cast {
         session.disconnect();
     }

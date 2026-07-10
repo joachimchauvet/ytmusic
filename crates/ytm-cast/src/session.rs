@@ -24,8 +24,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rust_cast::channels::connection::ConnectionChannel;
-use rust_cast::channels::heartbeat::HeartbeatResponse;
 use rust_cast::channels::heartbeat::HeartbeatChannel;
+use rust_cast::channels::heartbeat::HeartbeatResponse;
+use rust_cast::channels::media::{
+    LoadOptions, Media, MediaChannel, Metadata, MusicTrackMediaMetadata, StreamType,
+};
 use rust_cast::channels::receiver::{Application, CastDeviceApp, ReceiverChannel};
 use rust_cast::message_manager::{CastMessagePayload, MessageManager};
 use rust_cast::{ChannelMessage, NoCertificateVerification};
@@ -57,6 +60,16 @@ type CastStream = StreamOwned<ClientConnection, TcpStream>;
 enum Command {
     LaunchYoutube(oneshot::Sender<Result<String, CastError>>),
     LaunchApp(String, oneshot::Sender<Result<(), CastError>>),
+    LoadMedia {
+        url: String,
+        content_type: String,
+        title: Option<String>,
+        artist: Option<String>,
+        position_secs: f64,
+        reply: oneshot::Sender<Result<(), CastError>>,
+    },
+    PauseMedia(oneshot::Sender<Result<(), CastError>>),
+    ResumeMedia(oneshot::Sender<Result<(), CastError>>),
     StopApp(oneshot::Sender<Result<(), CastError>>),
     SetVolume(f32, oneshot::Sender<Result<(), CastError>>),
     GetVolume(oneshot::Sender<Result<f32, CastError>>),
@@ -67,6 +80,7 @@ struct Device {
     msg: Arc<MessageManager<CastStream>>,
     connection: ConnectionChannel<'static, CastStream>,
     heartbeat: HeartbeatChannel<'static, CastStream>,
+    media: MediaChannel<'static, CastStream>,
     receiver: ReceiverChannel<'static, CastStream>,
     socket: TcpStream,
 }
@@ -110,6 +124,7 @@ impl Device {
                 PLATFORM_RECEIVER_ID,
                 Arc::clone(&msg),
             ),
+            media: MediaChannel::new(DEFAULT_SENDER_ID, Arc::clone(&msg)),
             receiver: ReceiverChannel::new(
                 DEFAULT_SENDER_ID,
                 PLATFORM_RECEIVER_ID,
@@ -135,7 +150,9 @@ impl Device {
         }
 
         if self.receiver.can_handle(&cast_message) {
-            return Ok(ChannelMessage::Receiver(self.receiver.parse(&cast_message)?));
+            return Ok(ChannelMessage::Receiver(
+                self.receiver.parse(&cast_message)?,
+            ));
         }
 
         Ok(ChannelMessage::Raw(cast_message))
@@ -212,7 +229,40 @@ impl CastSession {
     /// Launches an arbitrary Cast receiver app by id.
     pub async fn launch_app(&self, app_id: impl Into<String>) -> Result<(), CastError> {
         let app_id = app_id.into();
-        self.dispatch(move |tx| Command::LaunchApp(app_id, tx)).await
+        self.dispatch(move |tx| Command::LaunchApp(app_id, tx))
+            .await
+    }
+
+    /// Plays a resolved HTTP media stream through Cast's default receiver.
+    pub async fn load_media(
+        &self,
+        url: impl Into<String>,
+        content_type: impl Into<String>,
+        title: Option<String>,
+        artist: Option<String>,
+        position_secs: f64,
+    ) -> Result<(), CastError> {
+        let url = url.into();
+        let content_type = content_type.into();
+        self.dispatch(move |reply| Command::LoadMedia {
+            url,
+            content_type,
+            title,
+            artist,
+            position_secs,
+            reply,
+        })
+        .await
+    }
+
+    /// Pauses media loaded through [`CastSession::load_media`].
+    pub async fn pause_media(&self) -> Result<(), CastError> {
+        self.dispatch(Command::PauseMedia).await
+    }
+
+    /// Resumes media loaded through [`CastSession::load_media`].
+    pub async fn resume_media(&self) -> Result<(), CastError> {
+        self.dispatch(Command::ResumeMedia).await
     }
 
     /// Stops the currently running app (if any) on the device.
@@ -269,6 +319,7 @@ fn run(
     let _ = ready_tx.send(Ok(()));
 
     let mut current_app: Option<Application> = None;
+    let mut current_media_session: Option<i32> = None;
 
     loop {
         // 1. Execute everything queued so far.
@@ -278,7 +329,9 @@ fn run(
                     let _ = device.connection.disconnect(PLATFORM_RECEIVER_ID);
                     return;
                 }
-                Ok(cmd) => handle_command(&device, &mut current_app, cmd),
+                Ok(cmd) => {
+                    handle_command(&device, &mut current_app, &mut current_media_session, cmd)
+                }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return,
             }
@@ -315,6 +368,7 @@ fn handle_inbound(device: &Device, message: ChannelMessage) -> Result<(), CastEr
 fn handle_command(
     device: &Device,
     current_app: &mut Option<Application>,
+    current_media_session: &mut Option<i32>,
     cmd: Command,
 ) {
     match cmd {
@@ -322,17 +376,51 @@ fn handle_command(
             let _ = reply.send(launch_youtube_inner(device, current_app));
         }
         Command::LaunchApp(app_id, reply) => {
-            let result = device.with_rpc_read_timeout(|| {
-                device.receiver.launch_app(&CastDeviceApp::Custom(app_id))
-            })
-            .map(|app| {
-                *current_app = Some(app);
-            });
+            let result = device
+                .with_rpc_read_timeout(|| {
+                    device.receiver.launch_app(&CastDeviceApp::Custom(app_id))
+                })
+                .map(|app| {
+                    *current_app = Some(app);
+                });
+            let _ = reply.send(result);
+        }
+        Command::LoadMedia {
+            url,
+            content_type,
+            title,
+            artist,
+            position_secs,
+            reply,
+        } => {
+            let result = load_media_inner(
+                device,
+                current_app,
+                current_media_session,
+                url,
+                content_type,
+                title,
+                artist,
+                position_secs,
+            );
+            let _ = reply.send(result);
+        }
+        Command::PauseMedia(reply) => {
+            let result =
+                control_media_inner(device, current_app.as_ref(), *current_media_session, false);
+            let _ = reply.send(result);
+        }
+        Command::ResumeMedia(reply) => {
+            let result =
+                control_media_inner(device, current_app.as_ref(), *current_media_session, true);
             let _ = reply.send(result);
         }
         Command::StopApp(reply) => {
+            *current_media_session = None;
             let result = match current_app.take() {
-                Some(app) => device.with_rpc_read_timeout(|| device.receiver.stop_app(app.session_id)),
+                Some(app) => {
+                    device.with_rpc_read_timeout(|| device.receiver.stop_app(app.session_id))
+                }
                 None => Ok(()),
             };
             let _ = reply.send(result);
@@ -353,13 +441,89 @@ fn handle_command(
     }
 }
 
+fn load_media_inner(
+    device: &Device,
+    current_app: &mut Option<Application>,
+    current_media_session: &mut Option<i32>,
+    url: String,
+    content_type: String,
+    title: Option<String>,
+    artist: Option<String>,
+    position_secs: f64,
+) -> Result<(), CastError> {
+    let app = device.with_rpc_read_timeout(|| {
+        device
+            .receiver
+            .launch_app(&CastDeviceApp::DefaultMediaReceiver)
+    })?;
+    device.connection.connect(app.transport_id.clone())?;
+
+    let media = Media {
+        content_id: url,
+        stream_type: StreamType::Buffered,
+        content_type,
+        metadata: Some(Metadata::MusicTrack(MusicTrackMediaMetadata {
+            title,
+            artist,
+            ..MusicTrackMediaMetadata::default()
+        })),
+        duration: None,
+    };
+    let options = LoadOptions {
+        current_time: position_secs.max(0.0),
+        autoplay: true,
+    };
+    let status = device.with_rpc_read_timeout(|| {
+        device.media.load_with_opts(
+            app.transport_id.clone(),
+            app.session_id.clone(),
+            &media,
+            options,
+        )
+    })?;
+    let initial = status
+        .entries
+        .first()
+        .ok_or_else(|| CastError::Protocol("media receiver returned no session".into()))?;
+    let media_session_id = initial.media_session_id;
+
+    *current_app = Some(app);
+    *current_media_session = Some(media_session_id);
+    Ok(())
+}
+
+fn control_media_inner(
+    device: &Device,
+    app: Option<&Application>,
+    media_session_id: Option<i32>,
+    play: bool,
+) -> Result<(), CastError> {
+    let app = app.ok_or_else(|| CastError::Protocol("no active media receiver".into()))?;
+    let media_session_id =
+        media_session_id.ok_or_else(|| CastError::Protocol("no active media session".into()))?;
+    device
+        .with_rpc_read_timeout(|| {
+            if play {
+                device
+                    .media
+                    .play(app.transport_id.clone(), media_session_id)
+            } else {
+                device
+                    .media
+                    .pause(app.transport_id.clone(), media_session_id)
+            }
+        })
+        .map(|_| ())
+}
+
 /// Launches the YouTube receiver, connects to its transport, requests the mdx
 /// session status and returns the `screenId`.
 fn launch_youtube_inner(
     device: &Device,
     current_app: &mut Option<Application>,
 ) -> Result<String, CastError> {
-    let app = device.with_rpc_read_timeout(|| device.receiver.launch_app(&CastDeviceApp::YouTube))?;
+    let app =
+        device.with_rpc_read_timeout(|| device.receiver.launch_app(&CastDeviceApp::YouTube))?;
     let transport_id = app.transport_id.clone();
 
     // A virtual connection to the app's transport is required before it will
@@ -501,9 +665,7 @@ mod tests {
 
     #[test]
     fn classifies_read_timeouts() {
-        let would_block = rust_cast::errors::Error::Io(io::Error::from(
-            io::ErrorKind::WouldBlock,
-        ));
+        let would_block = rust_cast::errors::Error::Io(io::Error::from(io::ErrorKind::WouldBlock));
         let timed_out = rust_cast::errors::Error::Io(io::Error::from(io::ErrorKind::TimedOut));
         let eof = rust_cast::errors::Error::Io(io::Error::from(io::ErrorKind::UnexpectedEof));
 
@@ -520,11 +682,7 @@ mod tests {
 
     #[test]
     fn screen_id_wait_returns_timeout_without_inbound_messages() {
-        let result = wait_for_screen_id(
-            Duration::from_millis(1),
-            |_| Ok(None),
-            || Ok(()),
-        );
+        let result = wait_for_screen_id(Duration::from_millis(1), |_| Ok(None), || Ok(()));
 
         assert!(matches!(result, Err(CastError::Timeout(_))));
     }
@@ -536,11 +694,7 @@ mod tests {
         )]
         .into_iter();
 
-        let result = wait_for_screen_id(
-            Duration::from_secs(1),
-            |_| Ok(messages.next()),
-            || Ok(()),
-        );
+        let result = wait_for_screen_id(Duration::from_secs(1), |_| Ok(messages.next()), || Ok(()));
 
         assert_eq!(result.unwrap(), Some("screen-1".to_string()));
     }
@@ -581,8 +735,8 @@ mod tests {
             let _ = release_rx.recv_timeout(Duration::from_secs(20));
         });
 
-        let result = tokio::time::timeout(Duration::from_secs(15), CastSession::connect(addr))
-            .await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(15), CastSession::connect(addr)).await;
 
         let _ = release_tx.send(());
         let _ = server.join();

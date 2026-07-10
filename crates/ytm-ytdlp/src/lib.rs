@@ -165,6 +165,11 @@ pub async fn resolve(program: &Path, video_id: &str) -> Result<ResolvedStream> {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let output = Command::new(program)
         .args([
+            // YouTube may bind direct stream URLs to the resolver's public IP.
+            // A Cast receiver has its own IPv6 address, while devices on this
+            // LAN share the IPv4 NAT address, so IPv4 keeps the URL usable by
+            // the receiver as well as the desktop sender.
+            "--force-ipv4",
             "-j",
             "-f",
             "bestaudio[ext=m4a]/bestaudio",
