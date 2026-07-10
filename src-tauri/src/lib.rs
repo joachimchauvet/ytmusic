@@ -30,14 +30,27 @@ const BRIDGE_JS: &str = r#"
     clearInterval(ready);
 
     const api = window.__ytmCast = { player, invoke };
+    const bar = document.createElement('div');
+    bar.style.cssText = 'position:fixed;top:98px;right:20px;z-index:2147483647;display:flex;align-items:center;gap:9px;max-width:calc(100vw - 40px);padding:6px;border-radius:18px;background:#242424;color:#fff;font:600 13px system-ui;box-shadow:0 3px 14px #0008';
     const button = document.createElement('button');
     api.button = button;
     button.textContent = '▰ Cast';
     button.setAttribute('aria-label', 'Cast current track');
-    button.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483647;border:0;border-radius:18px;padding:9px 14px;background:#242424;color:#fff;font:600 13px system-ui;box-shadow:0 3px 14px #0008;cursor:pointer';
+    button.style.cssText = 'border:0;border-radius:14px;padding:7px 11px;background:transparent;color:#fff;font:600 13px system-ui;cursor:pointer;white-space:nowrap';
+    const volume = document.createElement('input');
+    volume.type = 'range';
+    volume.min = '0';
+    volume.max = '100';
+    volume.value = '50';
+    volume.setAttribute('aria-label', 'Cast device volume');
+    volume.style.cssText = 'display:none;width:112px;accent-color:#fff;cursor:pointer';
+    const stop = document.createElement('button');
+    stop.textContent = 'Stop';
+    stop.style.cssText = 'display:none;border:0;border-radius:12px;padding:6px 9px;background:#ffffff20;color:#fff;font:600 12px system-ui;cursor:pointer';
+    bar.append(button, volume, stop);
 
     const panel = document.createElement('div');
-    panel.style.cssText = 'display:none;position:fixed;right:20px;bottom:64px;z-index:2147483647;min-width:210px;max-width:300px;padding:7px;border-radius:10px;background:#242424;color:#fff;font:13px system-ui;box-shadow:0 5px 20px #0009';
+    panel.style.cssText = 'display:none;position:fixed;right:20px;top:144px;z-index:2147483647;min-width:210px;max-width:300px;padding:7px;border-radius:10px;background:#242424;color:#fff;font:13px system-ui;box-shadow:0 5px 20px #0009';
 
     const toast = (message) => {
       const el = document.createElement('div');
@@ -49,12 +62,20 @@ const BRIDGE_JS: &str = r#"
     const errorText = (error) => error?.message || String(error);
     const hidePanel = () => { panel.style.display = 'none'; };
     const setCastState = (deviceName, streamRequests = 0, upstreamStatus = 0) => {
+      const deviceChanged = api.deviceName !== deviceName;
       api.deviceName = deviceName || null;
       button.textContent = deviceName ? `▰ ${deviceName}` : '▰ Cast';
+      volume.style.display = deviceName ? 'block' : 'none';
+      stop.style.display = deviceName ? 'block' : 'none';
       const detail = streamRequests
         ? `receiver requested media${upstreamStatus ? ` (HTTP ${upstreamStatus})` : ''}`
         : 'waiting for receiver to request media';
       button.title = deviceName ? `Casting to ${deviceName} — ${detail}` : 'Cast current track';
+      if (deviceName && deviceChanged) {
+        invoke('cast_get_volume').then((level) => {
+          volume.value = String(Math.round(Math.max(0, Math.min(1, Number(level))) * 100));
+        }).catch(() => {});
+      }
     };
     const nowPlaying = () => {
       try {
@@ -86,6 +107,22 @@ const BRIDGE_JS: &str = r#"
       api.deviceId = null;
       setCastState(null);
     };
+    volume.addEventListener('input', () => {
+      if (!api.deviceId) return;
+      invoke('cast_set_volume', { level: Number(volume.value) / 100 })
+        .catch((error) => toast(errorText(error)));
+    });
+    stop.addEventListener('click', async () => {
+      stop.disabled = true;
+      try {
+        await api.disconnect();
+        toast('Casting stopped');
+      } catch (error) {
+        toast(errorText(error));
+      } finally {
+        stop.disabled = false;
+      }
+    });
     const muteLocalPlayer = () => {
       const currentPlayer = document.querySelector('#movie_player');
       if (!currentPlayer) return;
@@ -141,19 +178,6 @@ const BRIDGE_JS: &str = r#"
         invoke(playing ? 'cast_resume' : 'cast_pause').catch((error) => toast(errorText(error)));
       } else if (api.remotePlaying === undefined) {
         api.remotePlaying = playing;
-      }
-      const currentPlayer = document.querySelector('#movie_player');
-      const volume = Number(currentPlayer?.getVolume?.());
-      if (Number.isFinite(volume)) {
-        if (api.lastVolume !== undefined && api.lastVolume !== volume) {
-          invoke('cast_set_volume', { level: Math.max(0, Math.min(100, volume)) / 100 })
-            .catch((error) => toast(errorText(error)));
-        }
-        api.lastVolume = volume;
-      }
-      if (currentPlayer && !currentPlayer.isMuted?.()) {
-        invoke('cast_set_volume', { level: 0 }).catch((error) => toast(errorText(error)));
-        currentPlayer.mute?.();
       }
       if (api.lastPosition !== undefined && Math.abs(current.positionSecs - api.lastPosition) > 2.5) {
         invoke('cast_seek', { positionSecs: current.positionSecs }).catch((error) => toast(errorText(error)));
@@ -217,7 +241,6 @@ const BRIDGE_JS: &str = r#"
               api.deviceId = device.id;
               api.videoId = current.videoId;
               api.lastPosition = current.positionSecs;
-              api.lastVolume = Number(document.querySelector('#movie_player')?.getVolume?.());
               api.remotePlaying = true;
               muteLocalPlayer();
               setCastState(device.name);
@@ -240,12 +263,12 @@ const BRIDGE_JS: &str = r#"
       }
     });
     document.addEventListener('click', (event) => {
-      if (!panel.contains(event.target) && event.target !== button) hidePanel();
+      if (!panel.contains(event.target) && !bar.contains(event.target)) hidePanel();
     });
     const mount = () => {
       if (!document.body) return;
       if (!panel.isConnected) document.body.appendChild(panel);
-      if (!button.isConnected) document.body.appendChild(button);
+      if (!bar.isConnected) document.body.appendChild(bar);
     };
     mount();
     new MutationObserver(mount).observe(document.documentElement, { childList: true, subtree: true });
@@ -494,6 +517,16 @@ async fn cast_set_volume(state: State<'_, CastBridge>, level: f32) -> Result<(),
 }
 
 #[tauri::command]
+async fn cast_get_volume(state: State<'_, CastBridge>) -> Result<f32, String> {
+    let inner = state.inner.lock().await;
+    let cast = inner
+        .cast
+        .as_ref()
+        .ok_or_else(|| "No active Cast session".to_string())?;
+    cast.get_volume().await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn cast_disconnect(state: State<'_, CastBridge>) -> Result<(), String> {
     let (cast, proxy) = {
         let mut inner = state.inner.lock().await;
@@ -694,6 +727,7 @@ pub fn run() {
             cast_resume,
             cast_seek,
             cast_set_volume,
+            cast_get_volume,
             cast_disconnect
         ])
         .run(tauri::generate_context!())

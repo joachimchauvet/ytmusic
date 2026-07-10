@@ -20,6 +20,7 @@
     "allow-cast-resume",
     "allow-cast-seek",
     "allow-cast-set-volume",
+    "allow-cast-get-volume",
     "allow-cast-disconnect"
   ]
 }

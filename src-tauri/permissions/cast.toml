@@ -36,6 +36,11 @@ description = "Allows adjusting the active Cast device volume."
 commands.allow = ["cast_set_volume"]
 
 [[permission]]
+identifier = "allow-cast-get-volume"
+description = "Allows reading the active Cast device volume."
+commands.allow = ["cast_get_volume"]
+
+[[permission]]
 identifier = "allow-cast-disconnect"
 description = "Allows disconnecting the active Cast session."
 commands.allow = ["cast_disconnect"]
