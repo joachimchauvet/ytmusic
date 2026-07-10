@@ -8,7 +8,10 @@ use std::sync::{
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{webview::PageLoadEvent, Manager, State};
+use tauri::{
+    webview::PageLoadEvent, Manager, PhysicalPosition, PhysicalSize, State, WebviewBuilder,
+    WindowBuilder, WindowEvent,
+};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
@@ -16,6 +19,7 @@ use tokio::time::{timeout, Instant};
 use ytm_cast::{CastDevice, CastSession, DeviceEvent, Discovery};
 
 const SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15";
+const CAST_BAR_HEIGHT: u32 = 48;
 
 const BRIDGE_JS: &str = r#"
 (() => {
@@ -62,20 +66,14 @@ const BRIDGE_JS: &str = r#"
     const errorText = (error) => error?.message || String(error);
     const hidePanel = () => { panel.style.display = 'none'; };
     const setCastState = (deviceName, streamRequests = 0, upstreamStatus = 0) => {
-      const deviceChanged = api.deviceName !== deviceName;
       api.deviceName = deviceName || null;
       button.textContent = deviceName ? `▰ ${deviceName}` : '▰ Cast';
-      volume.style.display = deviceName ? 'block' : 'none';
-      stop.style.display = deviceName ? 'block' : 'none';
+      volume.style.display = 'none';
+      stop.style.display = 'none';
       const detail = streamRequests
         ? `receiver requested media${upstreamStatus ? ` (HTTP ${upstreamStatus})` : ''}`
         : 'waiting for receiver to request media';
       button.title = deviceName ? `Casting to ${deviceName} — ${detail}` : 'Cast current track';
-      if (deviceName && deviceChanged) {
-        invoke('cast_get_volume').then((level) => {
-          volume.value = String(Math.round(Math.max(0, Math.min(1, Number(level))) * 100));
-        }).catch(() => {});
-      }
     };
     const nowPlaying = () => {
       try {
@@ -95,8 +93,7 @@ const BRIDGE_JS: &str = r#"
     api.nowPlaying = nowPlaying;
     api.pause = () => invoke('cast_pause');
     api.resume = () => invoke('cast_resume');
-    api.disconnect = async () => {
-      await invoke('cast_disconnect');
+    const restoreLocalPlayer = () => {
       const savedVolume = sessionStorage.getItem('ytmCastVolume');
       const wasMuted = sessionStorage.getItem('ytmCastWasMuted') === 'true';
       const currentPlayer = document.querySelector('#movie_player');
@@ -104,6 +101,10 @@ const BRIDGE_JS: &str = r#"
       if (wasMuted) currentPlayer?.mute?.(); else currentPlayer?.unMute?.();
       sessionStorage.removeItem('ytmCastVolume');
       sessionStorage.removeItem('ytmCastWasMuted');
+    };
+    api.disconnect = async () => {
+      await invoke('cast_disconnect');
+      restoreLocalPlayer();
       api.deviceId = null;
       setCastState(null);
     };
@@ -135,7 +136,9 @@ const BRIDGE_JS: &str = r#"
     };
     const refreshCastStatus = () => invoke('cast_status')
       .then((status) => {
+        const wasConnected = Boolean(api.deviceId);
         api.deviceId = status?.deviceId || null;
+        if (wasConnected && !api.deviceId) restoreLocalPlayer();
         setCastState(status?.deviceName, status?.streamRequests, status?.upstreamStatus);
       })
       .catch(() => {});
@@ -703,20 +706,42 @@ pub fn run() {
             inner: Mutex::new(CastBridgeInner::default()),
         })
         .setup(|app| {
-            tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::External("https://music.youtube.com".parse().unwrap()),
-            )
-            .title("YT Music")
-            .inner_size(1280.0, 820.0)
-            .user_agent(SAFARI_USER_AGENT)
-            .on_page_load(|window, payload| {
-                if payload.event() == PageLoadEvent::Finished {
-                    let _ = window.eval(BRIDGE_JS);
+            let window = WindowBuilder::new(app, "main")
+                .title("YT Music")
+                .inner_size(1280.0, 820.0)
+                .build()?;
+            let size = window.inner_size()?;
+            let music = window.add_child(
+                WebviewBuilder::new(
+                    "music",
+                    tauri::WebviewUrl::External("https://music.youtube.com".parse().unwrap()),
+                )
+                .user_agent(SAFARI_USER_AGENT)
+                .on_page_load(|webview, payload| {
+                    if payload.event() == PageLoadEvent::Finished {
+                        let _ = webview.eval(BRIDGE_JS);
+                    }
+                }),
+                PhysicalPosition::new(0, 0),
+                PhysicalSize::new(size.width, size.height.saturating_sub(CAST_BAR_HEIGHT)),
+            )?;
+            let cast_controls = window.add_child(
+                WebviewBuilder::new(
+                    "cast-controls",
+                    tauri::WebviewUrl::App("cast-controls.html".into()),
+                ),
+                PhysicalPosition::new(0, size.height.saturating_sub(CAST_BAR_HEIGHT) as i32),
+                PhysicalSize::new(size.width, CAST_BAR_HEIGHT),
+            )?;
+            window.on_window_event(move |event| {
+                if let WindowEvent::Resized(size) = event {
+                    let music_height = size.height.saturating_sub(CAST_BAR_HEIGHT);
+                    let _ = music.set_size(PhysicalSize::new(size.width, music_height));
+                    let _ =
+                        cast_controls.set_position(PhysicalPosition::new(0, music_height as i32));
+                    let _ = cast_controls.set_size(PhysicalSize::new(size.width, CAST_BAR_HEIGHT));
                 }
-            })
-            .build()?;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
