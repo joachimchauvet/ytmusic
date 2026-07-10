@@ -77,9 +77,12 @@ const BRIDGE_JS: &str = r#"
     api.disconnect = async () => {
       await invoke('cast_disconnect');
       const savedVolume = sessionStorage.getItem('ytmCastVolume');
+      const wasMuted = sessionStorage.getItem('ytmCastWasMuted') === 'true';
       const currentPlayer = document.querySelector('#movie_player');
       if (savedVolume !== null) currentPlayer?.setVolume?.(Number(savedVolume));
+      if (wasMuted) currentPlayer?.mute?.(); else currentPlayer?.unMute?.();
       sessionStorage.removeItem('ytmCastVolume');
+      sessionStorage.removeItem('ytmCastWasMuted');
       api.deviceId = null;
       setCastState(null);
     };
@@ -88,8 +91,9 @@ const BRIDGE_JS: &str = r#"
       if (!currentPlayer) return;
       if (sessionStorage.getItem('ytmCastVolume') === null) {
         sessionStorage.setItem('ytmCastVolume', String(currentPlayer.getVolume?.() ?? 100));
+        sessionStorage.setItem('ytmCastWasMuted', String(currentPlayer.isMuted?.() ?? false));
       }
-      currentPlayer.setVolume?.(0);
+      currentPlayer.mute?.();
       currentPlayer.playVideo?.();
     };
     const refreshCastStatus = () => invoke('cast_status')
@@ -138,6 +142,19 @@ const BRIDGE_JS: &str = r#"
       } else if (api.remotePlaying === undefined) {
         api.remotePlaying = playing;
       }
+      const currentPlayer = document.querySelector('#movie_player');
+      const volume = Number(currentPlayer?.getVolume?.());
+      if (Number.isFinite(volume)) {
+        if (api.lastVolume !== undefined && api.lastVolume !== volume) {
+          invoke('cast_set_volume', { level: Math.max(0, Math.min(100, volume)) / 100 })
+            .catch((error) => toast(errorText(error)));
+        }
+        api.lastVolume = volume;
+      }
+      if (currentPlayer && !currentPlayer.isMuted?.()) {
+        invoke('cast_set_volume', { level: 0 }).catch((error) => toast(errorText(error)));
+        currentPlayer.mute?.();
+      }
       if (api.lastPosition !== undefined && Math.abs(current.positionSecs - api.lastPosition) > 2.5) {
         invoke('cast_seek', { positionSecs: current.positionSecs }).catch((error) => toast(errorText(error)));
       }
@@ -181,6 +198,7 @@ const BRIDGE_JS: &str = r#"
               api.deviceId = device.id;
               api.videoId = current.videoId;
               api.lastPosition = current.positionSecs;
+              api.lastVolume = Number(document.querySelector('#movie_player')?.getVolume?.());
               api.remotePlaying = true;
               muteLocalPlayer();
               setCastState(device.name);
@@ -444,6 +462,18 @@ async fn cast_seek(state: State<'_, CastBridge>, position_secs: f64) -> Result<(
 }
 
 #[tauri::command]
+async fn cast_set_volume(state: State<'_, CastBridge>, level: f32) -> Result<(), String> {
+    let inner = state.inner.lock().await;
+    let cast = inner
+        .cast
+        .as_ref()
+        .ok_or_else(|| "No active Cast session".to_string())?;
+    cast.set_volume(level)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn cast_disconnect(state: State<'_, CastBridge>) -> Result<(), String> {
     let (cast, proxy) = {
         let mut inner = state.inner.lock().await;
@@ -642,6 +672,7 @@ pub fn run() {
             cast_pause,
             cast_resume,
             cast_seek,
+            cast_set_volume,
             cast_disconnect
         ])
         .run(tauri::generate_context!())
