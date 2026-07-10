@@ -11,6 +11,11 @@ description = "Allows sending the current YouTube Music track to a Cast device."
 commands.allow = ["cast_current"]
 
 [[permission]]
+identifier = "allow-cast-status"
+description = "Allows reading the current native Cast connection state."
+commands.allow = ["cast_status"]
+
+[[permission]]
 identifier = "allow-cast-pause"
 description = "Allows pausing the active Cast session."
 commands.allow = ["cast_pause"]

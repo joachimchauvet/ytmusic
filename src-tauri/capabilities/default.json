@@ -15,6 +15,7 @@
     "core:event:default",
     "allow-cast-list-devices",
     "allow-cast-current",
+    "allow-cast-status",
     "allow-cast-pause",
     "allow-cast-resume",
     "allow-cast-disconnect"

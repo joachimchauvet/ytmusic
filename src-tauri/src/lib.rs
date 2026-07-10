@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{Manager, State};
-use tokio::sync::Mutex;
+use tauri::{webview::PageLoadEvent, Manager, State};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Mutex};
 use tokio::time::{timeout, Instant};
 use ytm_cast::{CastDevice, CastSession, DeviceEvent, Discovery};
 
@@ -11,7 +14,8 @@ const SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)
 
 const BRIDGE_JS: &str = r#"
 (() => {
-  if (location.origin !== 'https://music.youtube.com' || window.__ytmCast) return;
+  if (location.origin !== 'https://music.youtube.com') return;
+  if (window.__ytmCast?.button?.isConnected) return;
   window.__ytmCast = { starting: true };
 
   const ready = setInterval(() => {
@@ -22,6 +26,7 @@ const BRIDGE_JS: &str = r#"
 
     const api = window.__ytmCast = { player, invoke };
     const button = document.createElement('button');
+    api.button = button;
     button.textContent = '▰ Cast';
     button.setAttribute('aria-label', 'Cast current track');
     button.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483647;border:0;border-radius:18px;padding:9px 14px;background:#242424;color:#fff;font:600 13px system-ui;box-shadow:0 3px 14px #0008;cursor:pointer';
@@ -38,15 +43,21 @@ const BRIDGE_JS: &str = r#"
     };
     const errorText = (error) => error?.message || String(error);
     const hidePanel = () => { panel.style.display = 'none'; };
+    const setCastState = (deviceName) => {
+      api.deviceName = deviceName || null;
+      button.textContent = deviceName ? `▰ ${deviceName}` : '▰ Cast';
+      button.title = deviceName ? `Casting to ${deviceName}` : 'Cast current track';
+    };
     const nowPlaying = () => {
       try {
-        const data = player.getVideoData?.();
+        const currentPlayer = document.querySelector('#movie_player');
+        const data = currentPlayer?.getVideoData?.();
         return {
           videoId: data?.video_id,
           title: data?.title,
           author: data?.author,
-          positionSecs: Number(player.getCurrentTime?.() || 0),
-          playerState: player.getPlayerState?.()
+          positionSecs: Number(currentPlayer?.getCurrentTime?.() || 0),
+          playerState: currentPlayer?.getPlayerState?.()
         };
       } catch (error) {
         return null;
@@ -55,7 +66,11 @@ const BRIDGE_JS: &str = r#"
     api.nowPlaying = nowPlaying;
     api.pause = () => invoke('cast_pause');
     api.resume = () => invoke('cast_resume');
-    api.disconnect = () => invoke('cast_disconnect');
+    api.disconnect = async () => {
+      await invoke('cast_disconnect');
+      setCastState(null);
+    };
+    invoke('cast_status').then((status) => setCastState(status?.deviceName)).catch(() => {});
 
     button.addEventListener('click', async () => {
       if (panel.style.display !== 'none') return hidePanel();
@@ -90,13 +105,14 @@ const BRIDGE_JS: &str = r#"
                 positionSecs: current.positionSecs,
                 deviceId: device.id
               });
-              try { player.pauseVideo?.(); } catch (_) {}
+              try { document.querySelector('#movie_player')?.pauseVideo?.(); } catch (_) {}
+              setCastState(device.name);
               toast(`Casting to ${device.name}`);
             } catch (error) {
               toast(errorText(error));
             } finally {
               button.disabled = false;
-              button.textContent = '▰ Cast';
+              setCastState(api.deviceName);
             }
           });
           panel.appendChild(item);
@@ -106,13 +122,19 @@ const BRIDGE_JS: &str = r#"
         toast(errorText(error));
       } finally {
         button.disabled = false;
-        button.textContent = '▰ Cast';
+        setCastState(api.deviceName);
       }
     });
     document.addEventListener('click', (event) => {
       if (!panel.contains(event.target) && event.target !== button) hidePanel();
     });
-    document.body.append(panel, button);
+    const mount = () => {
+      if (!document.body) return;
+      if (!panel.isConnected) document.body.appendChild(panel);
+      if (!button.isConnected) document.body.appendChild(button);
+    };
+    mount();
+    new MutationObserver(mount).observe(document.documentElement, { childList: true, subtree: true });
   }, 500);
 })();
 "#;
@@ -124,7 +146,21 @@ struct CastBridge {
 #[derive(Default)]
 struct CastBridgeInner {
     cast: Option<CastSession>,
+    proxy: Option<StreamProxy>,
+    active_device_name: Option<String>,
     devices: HashMap<String, CastDevice>,
+}
+
+struct StreamProxy {
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StreamProxy {
+    fn stop(self) {
+        let _ = self.shutdown.send(());
+        self.task.abort();
+    }
 }
 
 #[derive(Serialize)]
@@ -132,6 +168,12 @@ struct CastBridgeInner {
 struct CastDevicePayload {
     id: String,
     name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CastStatusPayload {
+    device_name: Option<String>,
 }
 
 #[tauri::command]
@@ -176,17 +218,24 @@ async fn cast_current(
     position_secs: f64,
     device_id: String,
 ) -> Result<(), String> {
-    let (addr, old_cast) = {
+    let (addr, device_name, old_cast, old_proxy) = {
         let mut inner = state.inner.lock().await;
-        let addr = inner
+        let device = inner
             .devices
             .get(&device_id)
-            .map(|device| device.addr)
             .ok_or_else(|| format!("Cast device {device_id:?} was not found; search again"))?;
-        (addr, inner.cast.take())
+        (
+            device.addr,
+            device.name.clone(),
+            inner.cast.take(),
+            inner.proxy.take(),
+        )
     };
     if let Some(session) = old_cast {
         session.disconnect();
+    }
+    if let Some(proxy) = old_proxy {
+        proxy.stop();
     }
 
     let cast = CastSession::connect(addr)
@@ -210,15 +259,25 @@ async fn cast_current(
         }
         Err(error) => return Err(format!("could not resolve track audio: {error}")),
     };
-    cast.load_media(stream.url, stream.mime_type, title, artist, position_secs)
+    let (proxy_url, proxy) = start_stream_proxy(addr, stream.url, stream.mime_type.clone()).await?;
+    cast.load_media(proxy_url, stream.mime_type, title, artist, position_secs)
         .await
         .map_err(|error| error.to_string())?;
 
     {
         let mut inner = state.inner.lock().await;
         inner.cast = Some(cast);
+        inner.proxy = Some(proxy);
+        inner.active_device_name = Some(device_name);
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn cast_status(state: State<'_, CastBridge>) -> Result<CastStatusPayload, String> {
+    Ok(CastStatusPayload {
+        device_name: state.inner.lock().await.active_device_name.clone(),
+    })
 }
 
 #[tauri::command]
@@ -243,12 +302,152 @@ async fn cast_resume(state: State<'_, CastBridge>) -> Result<(), String> {
 
 #[tauri::command]
 async fn cast_disconnect(state: State<'_, CastBridge>) -> Result<(), String> {
-    let cast = {
+    let (cast, proxy) = {
         let mut inner = state.inner.lock().await;
-        inner.cast.take()
+        inner.active_device_name = None;
+        (inner.cast.take(), inner.proxy.take())
     };
     if let Some(session) = cast {
         session.disconnect();
+    }
+    if let Some(proxy) = proxy {
+        proxy.stop();
+    }
+    Ok(())
+}
+
+async fn start_stream_proxy(
+    device_addr: SocketAddr,
+    source_url: String,
+    content_type: String,
+) -> Result<(String, StreamProxy), String> {
+    let local_ip = local_ipv4_for(device_addr)?;
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        .await
+        .map_err(|error| format!("could not start Cast stream proxy: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("could not inspect Cast stream proxy: {error}"))?
+        .port();
+    let client = reqwest::Client::builder()
+        .local_address(Some(IpAddr::V4(local_ip)))
+        .user_agent(SAFARI_USER_AGENT)
+        .build()
+        .map_err(|error| format!("could not create Cast stream client: {error}"))?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let allowed_ip = device_addr.ip();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((socket, peer)) = accepted else { break };
+                    let client = client.clone();
+                    let source_url = source_url.clone();
+                    let content_type = content_type.clone();
+                    tokio::spawn(async move {
+                        let _ = proxy_request(socket, peer.ip(), allowed_ip, client, source_url, content_type).await;
+                    });
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{local_ip}:{port}/stream"),
+        StreamProxy {
+            shutdown: shutdown_tx,
+            task,
+        },
+    ))
+}
+
+fn local_ipv4_for(device_addr: SocketAddr) -> Result<std::net::Ipv4Addr, String> {
+    if !device_addr.ip().is_ipv4() {
+        return Err("the selected Cast device does not have an IPv4 address".into());
+    }
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|error| format!("could not determine the local Cast address: {error}"))?;
+    socket
+        .connect(device_addr)
+        .map_err(|error| format!("could not determine the local Cast route: {error}"))?;
+    match socket
+        .local_addr()
+        .map_err(|error| format!("could not inspect the local Cast route: {error}"))?
+        .ip()
+    {
+        IpAddr::V4(address) => Ok(address),
+        IpAddr::V6(_) => Err("the local route to the Cast device is not IPv4".into()),
+    }
+}
+
+async fn proxy_request(
+    mut socket: TcpStream,
+    peer_ip: IpAddr,
+    allowed_ip: IpAddr,
+    client: reqwest::Client,
+    source_url: String,
+    content_type: String,
+) -> Result<(), ()> {
+    if peer_ip != allowed_ip {
+        let _ = socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Ok(());
+    }
+    let mut request = vec![0; 16 * 1024];
+    let count = socket.read(&mut request).await.map_err(|_| ())?;
+    let headers = std::str::from_utf8(&request[..count]).map_err(|_| ())?;
+    let mut lines = headers.lines();
+    let request_line = lines.next().ok_or(())?;
+    if !(request_line.starts_with("GET /stream") || request_line.starts_with("HEAD /stream")) {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Ok(());
+    }
+    let is_head = request_line.starts_with("HEAD ");
+    let range = lines.find_map(|line| {
+        line.split_once(':').and_then(|(name, value)| {
+            name.eq_ignore_ascii_case("range")
+                .then(|| value.trim().to_string())
+        })
+    });
+    let mut request = client.get(source_url);
+    if let Some(range) = range {
+        request = request.header(reqwest::header::RANGE, range);
+    }
+    let response = request.send().await.map_err(|_| ())?;
+    let status = response.status();
+    let mut reply = format!("HTTP/1.1 {}\r\n", status.as_u16());
+    for header in [
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::CONTENT_LENGTH,
+        reqwest::header::CONTENT_RANGE,
+        reqwest::header::ACCEPT_RANGES,
+        reqwest::header::CACHE_CONTROL,
+    ] {
+        if let Some(value) = response.headers().get(&header) {
+            if let Ok(value) = value.to_str() {
+                reply.push_str(header.as_str());
+                reply.push_str(": ");
+                reply.push_str(value);
+                reply.push_str("\r\n");
+            }
+        }
+    }
+    if !response
+        .headers()
+        .contains_key(reqwest::header::CONTENT_TYPE)
+    {
+        reply.push_str("content-type: ");
+        reply.push_str(&content_type);
+        reply.push_str("\r\n");
+    }
+    reply.push_str("connection: close\r\n\r\n");
+    socket.write_all(reply.as_bytes()).await.map_err(|_| ())?;
+    if !is_head {
+        let body = response.bytes().await.map_err(|_| ())?;
+        socket.write_all(&body).await.map_err(|_| ())?;
     }
     Ok(())
 }
@@ -268,13 +467,18 @@ pub fn run() {
             .title("YT Music")
             .inner_size(1280.0, 820.0)
             .user_agent(SAFARI_USER_AGENT)
-            .initialization_script(BRIDGE_JS)
+            .on_page_load(|window, payload| {
+                if payload.event() == PageLoadEvent::Finished {
+                    let _ = window.eval(BRIDGE_JS);
+                }
+            })
             .build()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             cast_list_devices,
             cast_current,
+            cast_status,
             cast_pause,
             cast_resume,
             cast_disconnect
