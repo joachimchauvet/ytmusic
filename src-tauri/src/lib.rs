@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicU16, AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{webview::PageLoadEvent, Manager, State};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::{timeout, Instant};
@@ -43,10 +48,13 @@ const BRIDGE_JS: &str = r#"
     };
     const errorText = (error) => error?.message || String(error);
     const hidePanel = () => { panel.style.display = 'none'; };
-    const setCastState = (deviceName) => {
+    const setCastState = (deviceName, streamRequests = 0, upstreamStatus = 0) => {
       api.deviceName = deviceName || null;
       button.textContent = deviceName ? `▰ ${deviceName}` : '▰ Cast';
-      button.title = deviceName ? `Casting to ${deviceName}` : 'Cast current track';
+      const detail = streamRequests
+        ? `receiver requested media${upstreamStatus ? ` (HTTP ${upstreamStatus})` : ''}`
+        : 'waiting for receiver to request media';
+      button.title = deviceName ? `Casting to ${deviceName} — ${detail}` : 'Cast current track';
     };
     const nowPlaying = () => {
       try {
@@ -70,7 +78,11 @@ const BRIDGE_JS: &str = r#"
       await invoke('cast_disconnect');
       setCastState(null);
     };
-    invoke('cast_status').then((status) => setCastState(status?.deviceName)).catch(() => {});
+    const refreshCastStatus = () => invoke('cast_status')
+      .then((status) => setCastState(status?.deviceName, status?.streamRequests, status?.upstreamStatus))
+      .catch(() => {});
+    refreshCastStatus();
+    setInterval(refreshCastStatus, 1500);
 
     button.addEventListener('click', async () => {
       if (panel.style.display !== 'none') return hidePanel();
@@ -155,12 +167,21 @@ struct CastBridgeInner {
 struct StreamProxy {
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
+    activity: Arc<ProxyActivity>,
+    file: PathBuf,
+}
+
+#[derive(Default)]
+struct ProxyActivity {
+    requests: AtomicUsize,
+    upstream_status: AtomicU16,
 }
 
 impl StreamProxy {
     fn stop(self) {
         let _ = self.shutdown.send(());
         self.task.abort();
+        let _ = std::fs::remove_file(self.file);
     }
 }
 
@@ -175,6 +196,8 @@ struct CastDevicePayload {
 #[serde(rename_all = "camelCase")]
 struct CastStatusPayload {
     device_name: Option<String>,
+    stream_requests: usize,
+    upstream_status: u16,
 }
 
 #[tauri::command]
@@ -247,23 +270,48 @@ async fn cast_current(
         .app_data_dir()
         .map_err(|error| format!("could not locate app data directory: {error}"))?
         .join("bin");
-    let program = ytm_ytdlp::program(&bin_dir);
+    let mut program = ytm_ytdlp::program(&bin_dir);
     let stream = match ytm_ytdlp::resolve(&program, &video_id).await {
         Ok(stream) => stream,
         Err(ytm_ytdlp::Error::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             ytm_ytdlp::ensure(&bin_dir)
                 .await
                 .map_err(|error| format!("could not install yt-dlp: {error}"))?;
-            ytm_ytdlp::resolve(&ytm_ytdlp::program(&bin_dir), &video_id)
+            program = ytm_ytdlp::program(&bin_dir);
+            ytm_ytdlp::resolve(&program, &video_id)
                 .await
                 .map_err(|error| format!("could not resolve track audio: {error}"))?
         }
         Err(error) => return Err(format!("could not resolve track audio: {error}")),
     };
-    let (proxy_url, proxy) = start_stream_proxy(addr, stream.url, stream.mime_type.clone()).await?;
-    cast.load_media(proxy_url, stream.mime_type, title, artist, position_secs)
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("could not locate Cast audio cache: {error}"))?
+        .join("cast");
+    tokio::fs::create_dir_all(&cache_dir)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("could not prepare Cast audio cache: {error}"))?;
+    let file = cache_dir.join(format!(
+        "cast-{}-{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        stream.ext
+    ));
+    ytm_ytdlp::download_audio(&program, &video_id, &file)
+        .await
+        .map_err(|error| format!("could not download track audio: {error}"))?;
+    let (proxy_url, proxy) = start_stream_proxy(addr, file, stream.mime_type.clone()).await?;
+    if let Err(error) = cast
+        .load_media(proxy_url, stream.mime_type, title, artist, position_secs)
+        .await
+    {
+        proxy.stop();
+        return Err(error.to_string());
+    }
 
     {
         let mut inner = state.inner.lock().await;
@@ -276,8 +324,21 @@ async fn cast_current(
 
 #[tauri::command]
 async fn cast_status(state: State<'_, CastBridge>) -> Result<CastStatusPayload, String> {
+    let inner = state.inner.lock().await;
+    let (stream_requests, upstream_status) = inner
+        .proxy
+        .as_ref()
+        .map(|proxy| {
+            (
+                proxy.activity.requests.load(Ordering::Relaxed),
+                proxy.activity.upstream_status.load(Ordering::Relaxed),
+            )
+        })
+        .unwrap_or_default();
     Ok(CastStatusPayload {
-        device_name: state.inner.lock().await.active_device_name.clone(),
+        device_name: inner.active_device_name.clone(),
+        stream_requests,
+        upstream_status,
     })
 }
 
@@ -319,7 +380,7 @@ async fn cast_disconnect(state: State<'_, CastBridge>) -> Result<(), String> {
 
 async fn start_stream_proxy(
     device_addr: SocketAddr,
-    source_url: String,
+    file: PathBuf,
     content_type: String,
 ) -> Result<(String, StreamProxy), String> {
     let local_ip = local_ipv4_for(device_addr)?;
@@ -330,24 +391,22 @@ async fn start_stream_proxy(
         .local_addr()
         .map_err(|error| format!("could not inspect Cast stream proxy: {error}"))?
         .port();
-    let client = reqwest::Client::builder()
-        .local_address(Some(IpAddr::V4(local_ip)))
-        .user_agent(SAFARI_USER_AGENT)
-        .build()
-        .map_err(|error| format!("could not create Cast stream client: {error}"))?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let allowed_ip = device_addr.ip();
+    let activity = Arc::new(ProxyActivity::default());
+    let task_activity = Arc::clone(&activity);
+    let task_file = file.clone();
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
                     let Ok((socket, peer)) = accepted else { break };
-                    let client = client.clone();
-                    let source_url = source_url.clone();
+                    let file = task_file.clone();
                     let content_type = content_type.clone();
+                    let activity = Arc::clone(&task_activity);
                     tokio::spawn(async move {
-                        let _ = proxy_request(socket, peer.ip(), allowed_ip, client, source_url, content_type).await;
+                        let _ = proxy_request(socket, peer.ip(), allowed_ip, file, content_type, activity).await;
                     });
                 }
             }
@@ -358,6 +417,8 @@ async fn start_stream_proxy(
         StreamProxy {
             shutdown: shutdown_tx,
             task,
+            activity,
+            file,
         },
     ))
 }
@@ -385,9 +446,9 @@ async fn proxy_request(
     mut socket: TcpStream,
     peer_ip: IpAddr,
     allowed_ip: IpAddr,
-    client: reqwest::Client,
-    source_url: String,
+    file: PathBuf,
     content_type: String,
+    activity: Arc<ProxyActivity>,
 ) -> Result<(), ()> {
     if peer_ip != allowed_ip {
         let _ = socket
@@ -406,6 +467,7 @@ async fn proxy_request(
             .await;
         return Ok(());
     }
+    activity.requests.fetch_add(1, Ordering::Relaxed);
     let is_head = request_line.starts_with("HEAD ");
     let range = lines.find_map(|line| {
         line.split_once(':').and_then(|(name, value)| {
@@ -413,44 +475,59 @@ async fn proxy_request(
                 .then(|| value.trim().to_string())
         })
     });
-    let mut request = client.get(source_url);
-    if let Some(range) = range {
-        request = request.header(reqwest::header::RANGE, range);
-    }
-    let response = request.send().await.map_err(|_| ())?;
-    let status = response.status();
-    let mut reply = format!("HTTP/1.1 {}\r\n", status.as_u16());
-    for header in [
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::CONTENT_RANGE,
-        reqwest::header::ACCEPT_RANGES,
-        reqwest::header::CACHE_CONTROL,
-    ] {
-        if let Some(value) = response.headers().get(&header) {
-            if let Ok(value) = value.to_str() {
-                reply.push_str(header.as_str());
-                reply.push_str(": ");
-                reply.push_str(value);
-                reply.push_str("\r\n");
-            }
+    let length = tokio::fs::metadata(&file).await.map_err(|_| ())?.len();
+    let (start, end, status) = match range.as_deref().and_then(parse_range) {
+        Some((start, end)) if start < length => (start, end.min(length - 1), 206),
+        Some(_) => {
+            socket
+                .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .map_err(|_| ())?;
+            return Ok(());
         }
+        None => (0, length.saturating_sub(1), 200),
+    };
+    let body_length = end.saturating_sub(start).saturating_add(1);
+    activity.upstream_status.store(status, Ordering::Relaxed);
+    let mut reply = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {body_length}\r\naccept-ranges: bytes\r\nconnection: close\r\n"
+    );
+    if status == 206 {
+        reply.push_str(&format!("content-range: bytes {start}-{end}/{length}\r\n"));
     }
-    if !response
-        .headers()
-        .contains_key(reqwest::header::CONTENT_TYPE)
-    {
-        reply.push_str("content-type: ");
-        reply.push_str(&content_type);
-        reply.push_str("\r\n");
-    }
-    reply.push_str("connection: close\r\n\r\n");
+    reply.push_str("\r\n");
     socket.write_all(reply.as_bytes()).await.map_err(|_| ())?;
     if !is_head {
-        let body = response.bytes().await.map_err(|_| ())?;
-        socket.write_all(&body).await.map_err(|_| ())?;
+        let mut audio = tokio::fs::File::open(file).await.map_err(|_| ())?;
+        audio
+            .seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|_| ())?;
+        let mut remaining = body_length;
+        let mut buffer = [0; 64 * 1024];
+        while remaining > 0 {
+            let chunk_len = remaining.min(buffer.len() as u64) as usize;
+            let read = audio.read(&mut buffer[..chunk_len]).await.map_err(|_| ())?;
+            if read == 0 {
+                break;
+            }
+            socket.write_all(&buffer[..read]).await.map_err(|_| ())?;
+            remaining -= read as u64;
+        }
     }
     Ok(())
+}
+
+fn parse_range(value: &str) -> Option<(u64, u64)> {
+    let value = value.strip_prefix("bytes=")?;
+    let (start, end) = value.split_once('-')?;
+    let start = start.parse().ok()?;
+    let end = if end.is_empty() {
+        u64::MAX
+    } else {
+        end.parse().ok()?
+    };
+    Some((start, end))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

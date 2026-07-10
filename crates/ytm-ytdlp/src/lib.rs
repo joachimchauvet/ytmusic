@@ -198,6 +198,46 @@ pub async fn resolve(program: &Path, video_id: &str) -> Result<ResolvedStream> {
     parse_ytdlp_json(&stdout)
 }
 
+/// Downloads the selected audio stream to a local M4A file.
+///
+/// yt-dlp handles the challenge and request context associated with YouTube's
+/// signed stream URLs, which a Cast receiver cannot reproduce.
+pub async fn download_audio(program: &Path, video_id: &str, destination: &Path) -> Result<()> {
+    if !valid_video_id(video_id) {
+        return Err(Error::Parse("invalid video id".to_string()));
+    }
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let output = Command::new(program)
+        .args([
+            "--force-ipv4",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio",
+            "--no-playlist",
+            "--no-warnings",
+            "--no-part",
+            "--force-overwrites",
+            "--extractor-args",
+            "youtube:player_client=tv,android_vr",
+            "-o",
+            &destination.to_string_lossy(),
+            &url,
+        ])
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(Error::ExitStatus {
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    if !destination.is_file() {
+        return Err(Error::Parse(
+            "yt-dlp did not create the audio file".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Parses a single yt-dlp `-j` JSON object into a resolved stream.
 pub fn parse_ytdlp_json(stdout: &str) -> Result<ResolvedStream> {
     let value: Value = serde_json::from_str(stdout).map_err(|err| Error::Parse(err.to_string()))?;
