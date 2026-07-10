@@ -15,7 +15,7 @@
   #devices { display: none; gap: 7px; min-width: 0; overflow: hidden; }
 </style>
 <div id="bar">
-  <span id="label">Not casting</span>
+  <span id="label"></span>
   <button id="start">Cast</button>
   <div id="devices"></div>
   <input id="volume" type="range" min="0" max="100" aria-label="Cast device volume">
@@ -42,11 +42,15 @@
       stop.style.display = connected ? 'block' : 'none';
       volume.style.display = connected ? 'block' : 'none';
       if (!connected) {
-        if (!picking) label.textContent = 'Not casting';
+        if (!picking) {
+          label.textContent = '';
+          label.style.display = 'none';
+        }
         return;
       }
       picking = false;
       devices.style.display = 'none';
+      label.style.display = 'inline';
       label.textContent = `Casting to ${status.deviceName}`;
       if (!updatingVolume) {
         const level = await invoke('cast_get_volume');
@@ -54,6 +58,7 @@
       }
     } catch (_) {
       connected = false;
+      label.style.display = 'none';
       start.style.display = 'block';
       stop.style.display = 'none';
       volume.style.display = 'none';
@@ -65,10 +70,12 @@
       picking = false;
       devices.style.display = 'none';
       start.textContent = 'Cast';
-      label.textContent = 'Not casting';
+      label.textContent = '';
+      label.style.display = 'none';
       return;
     }
     start.disabled = true;
+    label.style.display = 'inline';
     label.textContent = 'Searching for devices…';
     try {
       const found = await invoke('cast_list_devices');
