@@ -360,6 +360,7 @@ async fn cast_current(
         )
     };
     if let Some(session) = old_cast {
+        let _ = session.stop_app().await;
         session.disconnect();
     }
     if let Some(proxy) = old_proxy {
@@ -501,6 +502,7 @@ async fn cast_disconnect(state: State<'_, CastBridge>) -> Result<(), String> {
         (inner.cast.take(), inner.proxy.take())
     };
     if let Some(session) = cast {
+        let _ = session.stop_app().await;
         session.disconnect();
     }
     if let Some(proxy) = proxy {
