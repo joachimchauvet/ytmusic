@@ -135,6 +135,7 @@ const BRIDGE_JS: &str = r#"
     };
     mount();
     new MutationObserver(mount).observe(document.documentElement, { childList: true, subtree: true });
+    setInterval(mount, 500);
   }, 500);
 })();
 "#;
