@@ -35,7 +35,7 @@ const BRIDGE_JS: &str = r#"
 
     const api = window.__ytmCast = { player, invoke };
     const bar = document.createElement('div');
-    bar.style.cssText = 'position:fixed;top:98px;right:20px;z-index:2147483647;display:flex;align-items:center;gap:9px;max-width:calc(100vw - 40px);padding:6px;border-radius:18px;background:#242424;color:#fff;font:600 13px system-ui;box-shadow:0 3px 14px #0008';
+    bar.style.cssText = 'display:none';
     const button = document.createElement('button');
     api.button = button;
     button.textContent = '▰ Cast';
@@ -189,6 +189,35 @@ const BRIDGE_JS: &str = r#"
     };
     setInterval(() => { void syncRemoteControls(); }, 1000);
 
+    const startCasting = async (device) => {
+      const current = nowPlaying();
+      if (!current?.videoId) return toast('No current track found');
+      api.casting = true;
+      try {
+        await invoke('cast_current', {
+          videoId: current.videoId,
+          title: current.title || null,
+          artist: current.author || null,
+          positionSecs: current.positionSecs,
+          deviceId: device.id
+        });
+        api.deviceId = device.id;
+        api.videoId = current.videoId;
+        api.lastPosition = current.positionSecs;
+        api.remotePlaying = true;
+        muteLocalPlayer();
+        setCastState(device.name);
+        toast(`Casting to ${device.name}`);
+      } catch (error) {
+        toast(errorText(error));
+      } finally {
+        api.casting = false;
+      }
+    };
+    window.__TAURI__?.event?.listen('ytm-cast-start', ({ payload }) => {
+      if (payload?.id && payload?.name) void startCasting(payload);
+    });
+
     button.addEventListener('click', async () => {
       if (panel.style.display !== 'none') return hidePanel();
       button.disabled = true;
@@ -229,27 +258,10 @@ const BRIDGE_JS: &str = r#"
           item.addEventListener('mouseleave', () => item.style.background = 'transparent');
           item.addEventListener('click', async () => {
             hidePanel();
-            const current = nowPlaying();
-            if (!current?.videoId) return toast('No current track found');
             button.disabled = true;
             button.textContent = 'Connecting…';
             try {
-              await invoke('cast_current', {
-                videoId: current.videoId,
-                title: current.title || null,
-                artist: current.author || null,
-                positionSecs: current.positionSecs,
-                deviceId: device.id
-              });
-              api.deviceId = device.id;
-              api.videoId = current.videoId;
-              api.lastPosition = current.positionSecs;
-              api.remotePlaying = true;
-              muteLocalPlayer();
-              setCastState(device.name);
-              toast(`Casting to ${device.name}`);
-            } catch (error) {
-              toast(errorText(error));
+              await startCasting(device);
             } finally {
               button.disabled = false;
               setCastState(api.deviceName);

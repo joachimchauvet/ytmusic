@@ -6,36 +6,47 @@
 <style>
   :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
   body { margin: 0; height: 100vh; background: #202020; color: #f5f5f5; display: flex; align-items: center; }
-  #bar { width: 100%; height: 100%; display: none; align-items: center; gap: 14px; padding: 0 18px; box-sizing: border-box; }
+  #bar { width: 100%; height: 100%; display: flex; align-items: center; gap: 12px; padding: 0 18px; box-sizing: border-box; }
   #label { font-size: 13px; font-weight: 650; white-space: nowrap; }
   #volume { width: min(220px, 28vw); accent-color: #fff; cursor: pointer; }
-  #stop { margin-left: auto; border: 0; border-radius: 14px; padding: 7px 13px; background: #ffffff1e; color: #fff; font: 600 12px system-ui; cursor: pointer; }
-  #stop:hover { background: #ffffff30; }
-  #empty { padding: 0 18px; font-size: 12px; color: #aaa; }
+  button { border: 0; border-radius: 14px; padding: 7px 13px; background: #ffffff1e; color: #fff; font: 600 12px system-ui; cursor: pointer; white-space: nowrap; }
+  button:hover { background: #ffffff30; }
+  #stop { margin-left: auto; }
+  #devices { display: none; gap: 7px; min-width: 0; overflow: hidden; }
 </style>
 <div id="bar">
-  <span id="label">Casting</span>
+  <span id="label">Not casting</span>
+  <button id="start">Cast</button>
+  <div id="devices"></div>
   <input id="volume" type="range" min="0" max="100" aria-label="Cast device volume">
   <button id="stop">Stop casting</button>
 </div>
-<div id="empty">Cast controls appear here while connected.</div>
 <script>
   const invoke = window.__TAURI__.core.invoke;
+  const emit = window.__TAURI__.event.emit;
   const bar = document.querySelector('#bar');
-  const empty = document.querySelector('#empty');
   const label = document.querySelector('#label');
+  const start = document.querySelector('#start');
+  const devices = document.querySelector('#devices');
   const volume = document.querySelector('#volume');
   const stop = document.querySelector('#stop');
   let connected = false;
+  let picking = false;
   let updatingVolume = false;
 
   async function refresh() {
     try {
       const status = await invoke('cast_status');
       connected = Boolean(status?.deviceName);
-      bar.style.display = connected ? 'flex' : 'none';
-      empty.style.display = connected ? 'none' : 'block';
-      if (!connected) return;
+      start.style.display = connected ? 'none' : 'block';
+      stop.style.display = connected ? 'block' : 'none';
+      volume.style.display = connected ? 'block' : 'none';
+      if (!connected) {
+        if (!picking) label.textContent = 'Not casting';
+        return;
+      }
+      picking = false;
+      devices.style.display = 'none';
       label.textContent = `Casting to ${status.deviceName}`;
       if (!updatingVolume) {
         const level = await invoke('cast_get_volume');
@@ -43,10 +54,47 @@
       }
     } catch (_) {
       connected = false;
-      bar.style.display = 'none';
-      empty.style.display = 'block';
+      start.style.display = 'block';
+      stop.style.display = 'none';
+      volume.style.display = 'none';
     }
   }
+
+  start.addEventListener('click', async () => {
+    if (picking) {
+      picking = false;
+      devices.style.display = 'none';
+      start.textContent = 'Cast';
+      label.textContent = 'Not casting';
+      return;
+    }
+    start.disabled = true;
+    label.textContent = 'Searching for devices…';
+    try {
+      const found = await invoke('cast_list_devices');
+      picking = true;
+      start.textContent = 'Cancel';
+      devices.replaceChildren();
+      for (const device of found) {
+        const item = document.createElement('button');
+        item.textContent = device.name;
+        item.addEventListener('click', () => {
+          picking = false;
+          devices.style.display = 'none';
+          start.textContent = 'Cast';
+          label.textContent = `Connecting to ${device.name}…`;
+          emit('ytm-cast-start', device);
+        });
+        devices.appendChild(item);
+      }
+      label.textContent = found.length ? 'Cast to' : 'No devices found';
+      devices.style.display = found.length ? 'flex' : 'none';
+    } catch (_) {
+      label.textContent = 'Could not find devices';
+    } finally {
+      start.disabled = false;
+    }
+  });
 
   volume.addEventListener('input', async () => {
     if (!connected) return;
