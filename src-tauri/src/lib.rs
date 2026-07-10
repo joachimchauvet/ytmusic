@@ -168,6 +168,25 @@ const BRIDGE_JS: &str = r#"
       button.textContent = 'Searching…';
       panel.replaceChildren();
       try {
+        if (api.deviceId) {
+          const stop = document.createElement('button');
+          stop.textContent = `Stop casting to ${api.deviceName || 'device'}`;
+          stop.style.cssText = 'display:block;width:100%;border:0;border-radius:7px;padding:9px;text-align:left;background:#ffffff18;color:#fff;font:600 13px system-ui;cursor:pointer';
+          stop.addEventListener('click', async () => {
+            hidePanel();
+            stop.disabled = true;
+            try {
+              await api.disconnect();
+              toast('Casting stopped');
+            } catch (error) {
+              toast(errorText(error));
+            }
+          });
+          panel.appendChild(stop);
+          const separator = document.createElement('div');
+          separator.style.cssText = 'height:1px;margin:6px 3px;background:#ffffff28';
+          panel.appendChild(separator);
+        }
         const devices = await invoke('cast_list_devices');
         if (!devices.length) {
           const empty = document.createElement('div');
