@@ -18,6 +18,7 @@
     "allow-cast-status",
     "allow-cast-pause",
     "allow-cast-resume",
+    "allow-cast-seek",
     "allow-cast-disconnect"
   ]
 }

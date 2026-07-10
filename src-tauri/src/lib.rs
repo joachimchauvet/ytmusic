@@ -76,13 +76,74 @@ const BRIDGE_JS: &str = r#"
     api.resume = () => invoke('cast_resume');
     api.disconnect = async () => {
       await invoke('cast_disconnect');
+      const savedVolume = sessionStorage.getItem('ytmCastVolume');
+      const currentPlayer = document.querySelector('#movie_player');
+      if (savedVolume !== null) currentPlayer?.setVolume?.(Number(savedVolume));
+      sessionStorage.removeItem('ytmCastVolume');
+      api.deviceId = null;
       setCastState(null);
     };
+    const muteLocalPlayer = () => {
+      const currentPlayer = document.querySelector('#movie_player');
+      if (!currentPlayer) return;
+      if (sessionStorage.getItem('ytmCastVolume') === null) {
+        sessionStorage.setItem('ytmCastVolume', String(currentPlayer.getVolume?.() ?? 100));
+      }
+      currentPlayer.setVolume?.(0);
+      currentPlayer.playVideo?.();
+    };
     const refreshCastStatus = () => invoke('cast_status')
-      .then((status) => setCastState(status?.deviceName, status?.streamRequests, status?.upstreamStatus))
+      .then((status) => {
+        api.deviceId = status?.deviceId || null;
+        setCastState(status?.deviceName, status?.streamRequests, status?.upstreamStatus);
+      })
       .catch(() => {});
     refreshCastStatus();
     setInterval(refreshCastStatus, 1500);
+
+    const castCurrent = async (current) => {
+      if (!api.deviceId || !current?.videoId || api.casting) return;
+      api.casting = true;
+      try {
+        await invoke('cast_current', {
+          videoId: current.videoId,
+          title: current.title || null,
+          artist: current.author || null,
+          positionSecs: current.positionSecs,
+          deviceId: api.deviceId
+        });
+        api.videoId = current.videoId;
+        api.lastPosition = current.positionSecs;
+        api.remotePlaying = true;
+        muteLocalPlayer();
+      } catch (error) {
+        toast(errorText(error));
+      } finally {
+        api.casting = false;
+      }
+    };
+    const syncRemoteControls = async () => {
+      if (!api.deviceId || api.casting) return;
+      const current = nowPlaying();
+      if (!current?.videoId) return;
+      if (api.videoId && api.videoId !== current.videoId) {
+        await castCurrent(current);
+        return;
+      }
+      api.videoId ||= current.videoId;
+      const playing = current.playerState === 1;
+      if (api.remotePlaying !== undefined && api.remotePlaying !== playing) {
+        api.remotePlaying = playing;
+        invoke(playing ? 'cast_resume' : 'cast_pause').catch((error) => toast(errorText(error)));
+      } else if (api.remotePlaying === undefined) {
+        api.remotePlaying = playing;
+      }
+      if (api.lastPosition !== undefined && Math.abs(current.positionSecs - api.lastPosition) > 2.5) {
+        invoke('cast_seek', { positionSecs: current.positionSecs }).catch((error) => toast(errorText(error)));
+      }
+      api.lastPosition = current.positionSecs;
+    };
+    setInterval(() => { void syncRemoteControls(); }, 1000);
 
     button.addEventListener('click', async () => {
       if (panel.style.display !== 'none') return hidePanel();
@@ -117,7 +178,11 @@ const BRIDGE_JS: &str = r#"
                 positionSecs: current.positionSecs,
                 deviceId: device.id
               });
-              try { document.querySelector('#movie_player')?.pauseVideo?.(); } catch (_) {}
+              api.deviceId = device.id;
+              api.videoId = current.videoId;
+              api.lastPosition = current.positionSecs;
+              api.remotePlaying = true;
+              muteLocalPlayer();
               setCastState(device.name);
               toast(`Casting to ${device.name}`);
             } catch (error) {
@@ -161,6 +226,7 @@ struct CastBridgeInner {
     cast: Option<CastSession>,
     proxy: Option<StreamProxy>,
     active_device_name: Option<String>,
+    active_device_id: Option<String>,
     devices: HashMap<String, CastDevice>,
 }
 
@@ -196,6 +262,7 @@ struct CastDevicePayload {
 #[serde(rename_all = "camelCase")]
 struct CastStatusPayload {
     device_name: Option<String>,
+    device_id: Option<String>,
     stream_requests: usize,
     upstream_status: u16,
 }
@@ -318,6 +385,7 @@ async fn cast_current(
         inner.cast = Some(cast);
         inner.proxy = Some(proxy);
         inner.active_device_name = Some(device_name);
+        inner.active_device_id = Some(device_id);
     }
     Ok(())
 }
@@ -337,6 +405,7 @@ async fn cast_status(state: State<'_, CastBridge>) -> Result<CastStatusPayload, 
         .unwrap_or_default();
     Ok(CastStatusPayload {
         device_name: inner.active_device_name.clone(),
+        device_id: inner.active_device_id.clone(),
         stream_requests,
         upstream_status,
     })
@@ -363,10 +432,23 @@ async fn cast_resume(state: State<'_, CastBridge>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn cast_seek(state: State<'_, CastBridge>, position_secs: f64) -> Result<(), String> {
+    let inner = state.inner.lock().await;
+    let cast = inner
+        .cast
+        .as_ref()
+        .ok_or_else(|| "No active Cast session".to_string())?;
+    cast.seek_media(position_secs)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn cast_disconnect(state: State<'_, CastBridge>) -> Result<(), String> {
     let (cast, proxy) = {
         let mut inner = state.inner.lock().await;
         inner.active_device_name = None;
+        inner.active_device_id = None;
         (inner.cast.take(), inner.proxy.take())
     };
     if let Some(session) = cast {
@@ -559,6 +641,7 @@ pub fn run() {
             cast_status,
             cast_pause,
             cast_resume,
+            cast_seek,
             cast_disconnect
         ])
         .run(tauri::generate_context!())

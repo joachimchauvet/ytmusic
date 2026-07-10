@@ -70,6 +70,10 @@ enum Command {
     },
     PauseMedia(oneshot::Sender<Result<(), CastError>>),
     ResumeMedia(oneshot::Sender<Result<(), CastError>>),
+    SeekMedia {
+        position_secs: f64,
+        reply: oneshot::Sender<Result<(), CastError>>,
+    },
     StopApp(oneshot::Sender<Result<(), CastError>>),
     SetVolume(f32, oneshot::Sender<Result<(), CastError>>),
     GetVolume(oneshot::Sender<Result<f32, CastError>>),
@@ -265,6 +269,15 @@ impl CastSession {
         self.dispatch(Command::ResumeMedia).await
     }
 
+    /// Seeks the media loaded through [`CastSession::load_media`].
+    pub async fn seek_media(&self, position_secs: f64) -> Result<(), CastError> {
+        self.dispatch(move |reply| Command::SeekMedia {
+            position_secs,
+            reply,
+        })
+        .await
+    }
+
     /// Stops the currently running app (if any) on the device.
     pub async fn stop_app(&self) -> Result<(), CastError> {
         self.dispatch(Command::StopApp).await
@@ -415,6 +428,18 @@ fn handle_command(
                 control_media_inner(device, current_app.as_ref(), *current_media_session, true);
             let _ = reply.send(result);
         }
+        Command::SeekMedia {
+            position_secs,
+            reply,
+        } => {
+            let result = seek_media_inner(
+                device,
+                current_app.as_ref(),
+                *current_media_session,
+                position_secs,
+            );
+            let _ = reply.send(result);
+        }
         Command::StopApp(reply) => {
             *current_media_session = None;
             let result = match current_app.take() {
@@ -512,6 +537,27 @@ fn control_media_inner(
                     .media
                     .pause(app.transport_id.clone(), media_session_id)
             }
+        })
+        .map(|_| ())
+}
+
+fn seek_media_inner(
+    device: &Device,
+    app: Option<&Application>,
+    media_session_id: Option<i32>,
+    position_secs: f64,
+) -> Result<(), CastError> {
+    let app = app.ok_or_else(|| CastError::Protocol("no active media receiver".into()))?;
+    let media_session_id =
+        media_session_id.ok_or_else(|| CastError::Protocol("no active media session".into()))?;
+    device
+        .with_rpc_read_timeout(|| {
+            device.media.seek(
+                app.transport_id.clone(),
+                media_session_id,
+                Some(position_secs.max(0.0) as f32),
+                None,
+            )
         })
         .map(|_| ())
 }

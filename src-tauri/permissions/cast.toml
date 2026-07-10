@@ -26,6 +26,11 @@ description = "Allows resuming the active Cast session."
 commands.allow = ["cast_resume"]
 
 [[permission]]
+identifier = "allow-cast-seek"
+description = "Allows seeking within the active Cast session."
+commands.allow = ["cast_seek"]
+
+[[permission]]
 identifier = "allow-cast-disconnect"
 description = "Allows disconnecting the active Cast session."
 commands.allow = ["cast_disconnect"]
