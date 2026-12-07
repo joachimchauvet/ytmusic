@@ -1,8 +1,7 @@
 [package]
 name = "ytmusic"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "YouTube Music desktop wrapper with native Chromecast casting"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -19,14 +18,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["unstable"] }
-tauri-plugin-opener = "2"
-ytm-innertube = { path = "../crates/ytm-innertube" }
 ytm-ytdlp = { path = "../crates/ytm-ytdlp" }
 ytm-cast = { path = "../crates/ytm-cast" }
-ytm-lounge = { path = "../crates/ytm-lounge" }
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-reqwest = { workspace = true }

@@ -21,7 +21,7 @@
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rust_cast::channels::connection::ConnectionChannel;
 use rust_cast::channels::heartbeat::HeartbeatChannel;
@@ -30,7 +30,7 @@ use rust_cast::channels::media::{
     LoadOptions, Media, MediaChannel, Metadata, MusicTrackMediaMetadata, StreamType,
 };
 use rust_cast::channels::receiver::{Application, CastDeviceApp, ReceiverChannel};
-use rust_cast::message_manager::{CastMessagePayload, MessageManager};
+use rust_cast::message_manager::MessageManager;
 use rust_cast::{ChannelMessage, NoCertificateVerification};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -38,19 +38,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::CastError;
 
-/// The YouTube receiver ("YouTube on TV") Cast application id.
-pub const YOUTUBE_APP_ID: &str = "233637DE";
-
-/// Namespace the YouTube receiver uses to expose its mdx (multi-device
-/// experience) session, including the `screenId` needed for the Lounge API.
-pub const MDX_NAMESPACE: &str = "urn:x-cast:com.google.youtube.mdx";
-
 /// Default platform receiver destination id used by `rust_cast`.
 const PLATFORM_RECEIVER_ID: &str = "receiver-0";
 const DEFAULT_SENDER_ID: &str = "sender-0";
 
-/// How long to wait for the mdx `screenId` after launching the receiver.
-const SCREEN_ID_TIMEOUT: Duration = Duration::from_secs(10);
 const RECEIVE_TICK: Duration = Duration::from_secs(1);
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -58,8 +49,6 @@ type CastStream = StreamOwned<ClientConnection, TcpStream>;
 
 /// Commands sent from [`CastSession`] to the connection thread.
 enum Command {
-    LaunchYoutube(oneshot::Sender<Result<String, CastError>>),
-    LaunchApp(String, oneshot::Sender<Result<(), CastError>>),
     LoadMedia {
         url: String,
         content_type: String,
@@ -224,19 +213,6 @@ impl CastSession {
         rx.await.map_err(|_| CastError::Disconnected)?
     }
 
-    /// Launches the YouTube receiver app and returns its `screenId`, which is the
-    /// input to the Lounge pairing token exchange.
-    pub async fn launch_youtube(&self) -> Result<String, CastError> {
-        self.dispatch(Command::LaunchYoutube).await
-    }
-
-    /// Launches an arbitrary Cast receiver app by id.
-    pub async fn launch_app(&self, app_id: impl Into<String>) -> Result<(), CastError> {
-        let app_id = app_id.into();
-        self.dispatch(move |tx| Command::LaunchApp(app_id, tx))
-            .await
-    }
-
     /// Plays a resolved HTTP media stream through Cast's default receiver.
     pub async fn load_media(
         &self,
@@ -385,19 +361,6 @@ fn handle_command(
     cmd: Command,
 ) {
     match cmd {
-        Command::LaunchYoutube(reply) => {
-            let _ = reply.send(launch_youtube_inner(device, current_app));
-        }
-        Command::LaunchApp(app_id, reply) => {
-            let result = device
-                .with_rpc_read_timeout(|| {
-                    device.receiver.launch_app(&CastDeviceApp::Custom(app_id))
-                })
-                .map(|app| {
-                    *current_app = Some(app);
-                });
-            let _ = reply.send(result);
-        }
         Command::LoadMedia {
             url,
             content_type,
@@ -562,152 +525,11 @@ fn seek_media_inner(
         .map(|_| ())
 }
 
-/// Launches the YouTube receiver, connects to its transport, requests the mdx
-/// session status and returns the `screenId`.
-fn launch_youtube_inner(
-    device: &Device,
-    current_app: &mut Option<Application>,
-) -> Result<String, CastError> {
-    let app =
-        device.with_rpc_read_timeout(|| device.receiver.launch_app(&CastDeviceApp::YouTube))?;
-    let transport_id = app.transport_id.clone();
-
-    // A virtual connection to the app's transport is required before it will
-    // talk to us on its private namespaces.
-    device.connection.connect(transport_id.clone())?;
-    *current_app = Some(app);
-
-    // Ask the receiver for its mdx session status (contains the screenId).
-    device
-        .receiver
-        .broadcast_message(MDX_NAMESPACE, &GetMdxSessionStatus::default())?;
-
-    wait_for_screen_id(
-        SCREEN_ID_TIMEOUT,
-        |_| match device.receive() {
-            Ok(message) => Ok(Some(message)),
-            Err(err) if is_read_timeout(&err) => Ok(None),
-            Err(err) => Err(CastError::from(err)),
-        },
-        || {
-            device.heartbeat.pong()?;
-            Ok(())
-        },
-    )
-    .and_then(|screen_id| screen_id.ok_or(CastError::NoScreenId))
-    .inspect_err(|_| {
-        let _ = device.connection.disconnect(transport_id);
-    })
-}
-
-fn wait_for_screen_id(
-    timeout: Duration,
-    mut recv: impl FnMut(Duration) -> Result<Option<ChannelMessage>, CastError>,
-    mut on_heartbeat_ping: impl FnMut() -> Result<(), CastError>,
-) -> Result<Option<String>, CastError> {
-    let deadline = Instant::now() + timeout;
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        let tick = remaining.min(RECEIVE_TICK);
-        match recv(tick)? {
-            None => {}
-            Some(message) => match message {
-                ChannelMessage::Heartbeat(HeartbeatResponse::Ping) => {
-                    on_heartbeat_ping()?;
-                }
-                ChannelMessage::Raw(msg) if msg.namespace == MDX_NAMESPACE => {
-                    if let Some(screen_id) = parse_screen_id(&msg.payload)? {
-                        return Ok(Some(screen_id));
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-    Err(CastError::Timeout("mdxSessionStatus".into()))
-}
-
-/// `{"type":"getMdxSessionStatus"}` request payload.
-#[derive(serde::Serialize)]
-struct GetMdxSessionStatus {
-    #[serde(rename = "type")]
-    typ: &'static str,
-}
-
-impl Default for GetMdxSessionStatus {
-    fn default() -> Self {
-        Self {
-            typ: "getMdxSessionStatus",
-        }
-    }
-}
-
-/// Parses a `screenId` out of an mdx-namespace payload, if this is an
-/// `mdxSessionStatus` message. Returns `Ok(None)` for other mdx messages so the
-/// caller keeps waiting.
-fn parse_screen_id(payload: &CastMessagePayload) -> Result<Option<String>, CastError> {
-    let text = match payload {
-        CastMessagePayload::String(s) => s,
-        CastMessagePayload::Binary(_) => return Ok(None),
-    };
-    parse_screen_id_str(text)
-}
-
-/// Pure parser split out for unit testing.
-fn parse_screen_id_str(text: &str) -> Result<Option<String>, CastError> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| CastError::Parse(e.to_string()))?;
-    if value.get("type").and_then(|t| t.as_str()) != Some("mdxSessionStatus") {
-        return Ok(None);
-    }
-    let screen_id = value
-        .get("data")
-        .and_then(|d| d.get("screenId"))
-        .and_then(|s| s.as_str())
-        .map(str::to_string);
-    Ok(screen_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_cast::message_manager::CastMessage;
     use std::net::TcpListener;
     use std::sync::mpsc as std_mpsc;
-
-    fn mdx_message(payload: &str) -> ChannelMessage {
-        ChannelMessage::Raw(CastMessage {
-            namespace: MDX_NAMESPACE.to_string(),
-            source: "receiver-0".to_string(),
-            destination: "sender-0".to_string(),
-            payload: CastMessagePayload::String(payload.to_string()),
-        })
-    }
-
-    #[test]
-    fn parses_screen_id_from_mdx_status() {
-        let payload = r#"{"type":"mdxSessionStatus","data":{"screenId":"abc-123","statusCode":1}}"#;
-        assert_eq!(
-            parse_screen_id_str(payload).unwrap(),
-            Some("abc-123".to_string())
-        );
-    }
-
-    #[test]
-    fn ignores_other_mdx_messages() {
-        let payload = r#"{"type":"mdxSessionSomethingElse","data":{}}"#;
-        assert_eq!(parse_screen_id_str(payload).unwrap(), None);
-    }
-
-    #[test]
-    fn missing_screen_id_is_none() {
-        let payload = r#"{"type":"mdxSessionStatus","data":{"statusCode":1}}"#;
-        assert_eq!(parse_screen_id_str(payload).unwrap(), None);
-    }
-
-    #[test]
-    fn invalid_json_errors() {
-        assert!(parse_screen_id_str("not json").is_err());
-    }
 
     #[test]
     fn classifies_read_timeouts() {
@@ -718,53 +540,6 @@ mod tests {
         assert!(is_read_timeout(&would_block));
         assert!(is_read_timeout(&timed_out));
         assert!(!is_read_timeout(&eof));
-    }
-
-    #[test]
-    fn get_mdx_request_serializes_correctly() {
-        let json = serde_json::to_string(&GetMdxSessionStatus::default()).unwrap();
-        assert_eq!(json, r#"{"type":"getMdxSessionStatus"}"#);
-    }
-
-    #[test]
-    fn screen_id_wait_returns_timeout_without_inbound_messages() {
-        let result = wait_for_screen_id(Duration::from_millis(1), |_| Ok(None), || Ok(()));
-
-        assert!(matches!(result, Err(CastError::Timeout(_))));
-    }
-
-    #[test]
-    fn screen_id_wait_uses_forwarded_mdx_message() {
-        let mut messages = vec![mdx_message(
-            r#"{"type":"mdxSessionStatus","data":{"screenId":"screen-1"}}"#,
-        )]
-        .into_iter();
-
-        let result = wait_for_screen_id(Duration::from_secs(1), |_| Ok(messages.next()), || Ok(()));
-
-        assert_eq!(result.unwrap(), Some("screen-1".to_string()));
-    }
-
-    #[test]
-    fn screen_id_wait_answers_heartbeat_ping() {
-        let mut messages = vec![
-            ChannelMessage::Heartbeat(HeartbeatResponse::Ping),
-            mdx_message(r#"{"type":"mdxSessionStatus","data":{"screenId":"screen-2"}}"#),
-        ]
-        .into_iter();
-        let mut pongs = 0;
-
-        let result = wait_for_screen_id(
-            Duration::from_secs(1),
-            |_| Ok(messages.next()),
-            || {
-                pongs += 1;
-                Ok(())
-            },
-        );
-
-        assert_eq!(result.unwrap(), Some("screen-2".to_string()));
-        assert_eq!(pongs, 1);
     }
 
     #[tokio::test]

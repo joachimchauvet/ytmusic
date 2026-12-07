@@ -13,9 +13,9 @@ network.
 1. A small script injected into the YouTube Music page reads the current track
    (video ID, title, artist, position) from the site's player.
 2. Pick a device in the cast bar. The Rust shell resolves and downloads the
-   track's audio with a self-managed, auto-updating
-   [yt-dlp](https://github.com/yt-dlp/yt-dlp) binary (installed into the app's
-   data folder on first use).
+   track's audio with [yt-dlp](https://github.com/yt-dlp/yt-dlp). A `yt-dlp`
+   already on your `PATH` is used if present; otherwise the app downloads its
+   own copy into its data folder on first use.
 3. The shell serves that file over a local HTTP server on your LAN and tells
    the Chromecast's **Default Media Receiver** to play it, resuming at the
    current position.
@@ -74,31 +74,23 @@ src-tauri/        Tauri shell: window + two webviews, injected bridge script,
                   cast commands, local audio HTTP server
 dist-shim/        Static pages bundled with the app (the native cast bar)
 crates/
-  ytm-cast/       Chromecast: mDNS discovery + CASTv2 session (rust_cast)
-  ytm-ytdlp/      Installs/updates yt-dlp, resolves and downloads audio
-  ytm-innertube/  InnerTube API client (used by ytm-cli; not by the app)
-  ytm-lounge/     YouTube Lounge API client (used by ytm-cli; not by the app)
-  ytm-cli/        CLI harness for the crates above
-src/              Svelte UI from the earlier native-UI design; not used by
-                  this build
+  ytm-cast/       Chromecast: mDNS discovery + CASTv2 media session (rust_cast)
+  ytm-ytdlp/      Installs yt-dlp, resolves and downloads track audio
 ```
 
-[ARCHITECTURE.md](ARCHITECTURE.md) documents the earlier native-UI design
-(own Svelte UI, InnerTube, Lounge-based casting) that lives on the `dev`
-branch; it does not describe the wrapper approach.
+An earlier design with its own Svelte UI, an InnerTube client and
+Lounge-based casting lives on the `dev` branch.
 
-## Tests and CLI
+## Tests
 
 ```sh
-cargo test        # core crates; some tests hit YouTube live and need network
-cargo run -p ytm-cli -- discover                 # list Chromecasts on the LAN
-cargo run -p ytm-cli -- cast --device "Living Room" dQw4w9WgXcQ
+cargo test        # core crates; one test hits YouTube live and needs network
 ```
 
 ## Caveats
 
 - YouTube Music's page structure, the yt-dlp extractors and the Cast protocol
   details are all outside this project's control; expect occasional breakage
-  after YouTube changes. yt-dlp updates itself, which fixes most stream issues.
+  after YouTube changes. Most stream issues are fixed by updating yt-dlp.
 - macOS only for now (the shell's webview setup is untested elsewhere).
 - This is an unofficial client, not affiliated with Google or YouTube.

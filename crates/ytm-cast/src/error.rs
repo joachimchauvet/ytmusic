@@ -28,14 +28,6 @@ pub enum CastError {
     /// Timed out waiting for a response from the device.
     #[error("timed out waiting for {0}")]
     Timeout(String),
-
-    /// The receiver launched but never reported a `screenId` on the mdx namespace.
-    #[error("no screenId returned by the YouTube receiver")]
-    NoScreenId,
-
-    /// A response payload could not be parsed.
-    #[error("parse error: {0}")]
-    Parse(String),
 }
 
 impl From<mdns_sd::Error> for CastError {
