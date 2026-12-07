@@ -1,6 +1,6 @@
 [package]
 name = "ytmusic"
-version = "0.1.0"
+version = "0.1.1"
 description = "YouTube Music desktop wrapper with native Chromecast casting"
 edition = "2021"
 
