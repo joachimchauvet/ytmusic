@@ -26,6 +26,27 @@ network.
 Because each track is downloaded before it starts on the speaker, there is a
 short delay when casting begins and on every track change.
 
+## Install
+
+**From a release:** download the `.dmg` from the
+[Releases](https://github.com/joachimchauvet/ytmusic/releases) page and drag
+**YT Music** into Applications. The app is not signed or notarized, so macOS
+blocks the first launch: open it once, then go to System Settings → Privacy &
+Security and click **Open Anyway**. Alternatively, run:
+
+```sh
+xattr -cr "/Applications/YT Music.app"
+```
+
+**Build it yourself:** see below; a locally built app runs without the
+warning.
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`): bump
+the version in `src-tauri/tauri.conf.json`, then push a matching tag
+(`git tag v0.1.0 && git push origin v0.1.0`). The workflow builds a universal
+(Apple Silicon + Intel) DMG and attaches it to a draft release to review and
+publish.
+
 ## Run it
 
 Prerequisites: Xcode command line tools, [rustup](https://rustup.rs),

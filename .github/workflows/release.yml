@@ -1,0 +1,50 @@
+name: Release
+
+# Push a tag matching the app version (e.g. v0.1.0, from src-tauri/tauri.conf.json)
+# to build a universal macOS DMG and attach it to a draft GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4 # version comes from "packageManager" in package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: YT Music v__VERSION__
+          releaseBody: |
+            Universal macOS build (Apple Silicon + Intel).
+
+            The app is not signed or notarized. After moving it to Applications,
+            open it once, then allow it in System Settings → Privacy & Security
+            → "Open Anyway" (or run `xattr -cr "/Applications/YT Music.app"`).
+          releaseDraft: true
+          prerelease: false
+          args: --target universal-apple-darwin
