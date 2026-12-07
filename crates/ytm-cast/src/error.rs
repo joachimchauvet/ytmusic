@@ -24,10 +24,6 @@ pub enum CastError {
     /// The background connection thread has terminated, so the session is dead.
     #[error("cast connection closed")]
     Disconnected,
-
-    /// Timed out waiting for a response from the device.
-    #[error("timed out waiting for {0}")]
-    Timeout(String),
 }
 
 impl From<mdns_sd::Error> for CastError {

@@ -11,8 +11,6 @@ rust_cast = { version = "0.19", features = ["thread_safe"] }
 # provider rust_cast's NoCertificateVerification verifier expects.
 rustls = { version = "0.23", features = ["ring"] }
 mdns-sd = "0.13"
-serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

@@ -19,9 +19,10 @@ network.
 3. The shell serves that file over a local HTTP server on your LAN and tells
    the Chromecast's **Default Media Receiver** to play it, resuming at the
    current position.
-4. The local player is muted while casting. Play/pause, seeking, track changes
-   and volume in the YouTube Music UI are mirrored to the cast device; the
-   cast bar also has its own volume slider and a stop button.
+4. The local player is muted while casting. Play/pause, seeking and track
+   changes in the YouTube Music UI are mirrored to the cast device; use the
+   cast bar's volume slider to set the speaker volume, and its stop button to
+   end casting.
 
 Because each track is downloaded before it starts on the speaker, there is a
 short delay when casting begins and on every track change.
@@ -50,7 +51,7 @@ publish.
 ## Run it
 
 Prerequisites: Xcode command line tools, [rustup](https://rustup.rs),
-Node 20+ with pnpm (`corepack enable`).
+Node 22.13+ with pnpm (`corepack enable`).
 
 ```sh
 pnpm install
