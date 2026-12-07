@@ -12,3 +12,6 @@ vite.config.ts.timestamp-*
 
 # Rust
 /target
+
+# Claude memory notes (local only)
+/memory/
